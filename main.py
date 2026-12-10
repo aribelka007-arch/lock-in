@@ -6,12 +6,20 @@ from pathlib import Path
 import sys
 import threading
 import time
+from typing import Any, Dict, List, Optional
+
 import webview
+
 from checker import Checker
 from config import config
 
 
 logger = logging.getLogger("lockin")
+
+APP_NAME = "LOCK.IN"
+APP_USER_MODEL_ID = "LOCK.IN.IPInspector"
+DATA_DIR_NAME = "qtw_data"
+ICON_FILENAME = "app.ico"
 
 
 class Api:
@@ -29,17 +37,171 @@ class Api:
                 return
             self._last_emit_ts = now
             try:
-                payload = json.dumps(data, ensure_ascii=False)
+                payload = json.dumps(data, ensure_ascii=False, default=str)
                 script = (
                     f"window.dispatchEvent(new CustomEvent({json.dumps(event_name)}, "
                     f"{{ detail: {payload} }}));"
                 )
                 self._window_ref.evaluate_js(script)
             except Exception:
-                pass
+                logger.debug("Не удалось отправить событие %s в UI", event_name)
+
+    @staticmethod
+    def _fatal_summary(message: str) -> Dict[str, Any]:
+        return {
+            "level": "error",
+            "ok": False,
+            "title": "Проверка не выполнена",
+            "message": message,
+            "detail": message,
+            "errors": [{"kind": "fatal", "text": message}],
+            "warnings": [],
+        }
+
+    @staticmethod
+    def _build_summary(
+        ip_info: Dict[str, Any],
+        dns_info: Dict[str, Any],
+        results: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """Короткая сводка для плашки в верхней части окна."""
+        errors: List[Dict[str, str]] = []
+        warnings: List[Dict[str, str]] = []
+
+        if not ip_info.get("success"):
+            errors.append(
+                {
+                    "kind": "ip",
+                    "text": f"IP: {ip_info.get('error') or 'не удалось определить'}",
+                }
+            )
+
+        dns_status = dns_info.get("status") or ""
+        if dns_info.get("success") is False:
+            errors.append(
+                {
+                    "kind": "dns",
+                    "text": "DNS: "
+                    + (
+                        dns_info.get("detail")
+                        or dns_info.get("error")
+                        or "ошибка проверки"
+                    ),
+                }
+            )
+        elif dns_status == Checker.DNS_STATUS_LEAK:
+            warnings.append(
+                {
+                    "kind": "dns",
+                    "text": "DNS: "
+                    + (dns_info.get("detail") or "возможна утечка DNS"),
+                }
+            )
+
+        service_failures: List[tuple[str, str]] = []
+        blocked_services: List[str] = []
+        for item in results:
+            if item.get("badge") != "badge-danger":
+                continue
+            name = str(item.get("name") or item.get("id") or "Сервис")
+            if item.get("code"):
+                blocked_services.append(name)
+            else:
+                service_failures.append(
+                    (name, str(item.get("error") or "ошибка соединения"))
+                )
+
+        if service_failures:
+            total_services = len(results)
+            failed_names = [name for name, _ in service_failures]
+            unique_errors = {text for _, text in service_failures}
+            if len(unique_errors) == 1:
+                reason = next(iter(unique_errors))
+            else:
+                reason = "; ".join(
+                    f"{name}: {text}" for name, text in service_failures[:2]
+                )
+                if len(service_failures) > 2:
+                    reason += f"; и ещё {len(service_failures) - 2}"
+
+            if len(service_failures) == total_services and total_services > 0:
+                text = (
+                    f"Сервисы: {len(service_failures)} из {total_services} "
+                    f"недоступны — {reason}"
+                )
+            else:
+                text = f"Сервисы: {', '.join(failed_names)} — {reason}"
+            errors.append({"kind": "services", "text": text})
+
+        if blocked_services:
+            warnings.append(
+                {
+                    "kind": "services",
+                    "text": "Заблокированы: " + ", ".join(blocked_services),
+                }
+            )
+
+        if errors:
+            level = "error"
+            title = "Проверка завершилась с ошибкой"
+        elif warnings:
+            level = "warning"
+            title = "Проверка завершена с замечаниями"
+        else:
+            level = "ok"
+            title = "Проверка успешно завершена"
+
+        detail_parts = [item["text"] for item in errors + warnings]
+        detail = " · ".join(detail_parts) or "Все проверки прошли успешно"
+
+        return {
+            "level": level,
+            "ok": not errors,
+            "title": title,
+            "message": title,
+            "detail": detail,
+            "errors": errors,
+            "warnings": warnings,
+        }
 
     def run_check(self, port: int = 7897, group: str = "PROXY", mode: str = "direct"):
-        proxy_url = f"http://127.0.0.1:{int(port)}"
+        """Точка входа из UI. Никогда не отдаёт сырой трейсбэк в интерфейс."""
+        try:
+            return self._run_check(port=port, group=group, mode=mode)
+        except Exception as e:
+            logger.exception("Проверка прервана необработанной ошибкой")
+            message = (
+                "Проверка не выполнена из-за внутренней ошибки — "
+                "подробности в логе приложения"
+            )
+            summary = self._fatal_summary(message)
+            self._emit("check-finished", {"summary": summary}, force=True)
+            return {
+                "ip_info": {"success": False, "error": message},
+                "dns_info": {
+                    "success": False,
+                    "status": Checker.DNS_STATUS_ERROR,
+                    "mode": mode,
+                    "mode_label": "—",
+                    "resolver": "—",
+                    "latency": None,
+                    "detail": message,
+                    "error": message,
+                },
+                "results": [],
+                "summary": summary,
+            }
+
+    def _run_check(self, port: int, group: str, mode: str):
+        try:
+            proxy_port = int(port)
+        except (TypeError, ValueError):
+            proxy_port = 7897
+        proxy_port = max(1, min(65535, proxy_port))
+        if mode not in ("direct", "proxy", "all"):
+            mode = "direct"
+
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
         checker = Checker(mode=mode, proxy_url=proxy_url)
 
         self._emit(
@@ -70,6 +232,16 @@ class Api:
                 "success": False,
                 "error": ip_raw.get("error", "Не удалось определить IP"),
             }
+            # Сбой IP виден сразу, не дожидаясь конца всей проверки.
+            self._emit(
+                "check-alert",
+                {
+                    "level": "error",
+                    "title": "Не удалось определить IP",
+                    "message": ip_info["error"],
+                },
+                force=True,
+            )
 
         self._emit(
             "check-progress",
@@ -133,6 +305,17 @@ class Api:
             or "Нет данных",
             "error": dns_raw.get("error"),
         }
+
+        if dns_info["success"] is False:
+            self._emit(
+                "check-alert",
+                {
+                    "level": "error",
+                    "title": "Ошибка проверки DNS",
+                    "message": dns_info["detail"],
+                },
+                force=True,
+            )
 
         self._emit(
             "dns-result",
@@ -242,20 +425,24 @@ class Api:
             results_by_id[cfg["id"]] for cfg in services if cfg["id"] in results_by_id
         ]
 
+        summary = self._build_summary(ip_info, dns_info, ordered_results)
+        self._emit(
+            "check-finished",
+            {"summary": summary, "progress": 100},
+            force=True,
+        )
+
         return {
             "ip_info": ip_info,
             "dns_info": dns_info,
             "results": ordered_results,
+            "summary": summary,
         }
 
 
 def resource_path(relative_path: str) -> str:
     base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
     return str(base / relative_path)
-
-
-APP_NAME = "LOCK.IN"
-DATA_DIR_NAME = "qtw_data"
 
 
 def app_dir() -> Path:
@@ -287,6 +474,63 @@ def get_data_dir() -> Path:
     return fallback
 
 
+def _icon_candidates() -> List[Path]:
+    """Все места, где может лежать app.ico.
+
+    Порядок: распакованные данные PyInstaller (_MEIPASS), папка .exe,
+    _internal рядом с .exe (onedir), папка main.py (запуск из исходников).
+    """
+    candidates: List[Path] = []
+
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / ICON_FILENAME)
+
+    executable = Path(sys.executable)
+    try:
+        executable = executable.resolve()
+    except OSError:
+        pass
+    candidates.append(executable.parent / ICON_FILENAME)
+    candidates.append(executable.parent / "_internal" / ICON_FILENAME)
+    candidates.append(Path(__file__).resolve().parent / ICON_FILENAME)
+
+    return candidates
+
+
+def find_app_icon() -> Optional[str]:
+    """Возвращает первый существующий app.ico или None."""
+    seen = set()
+    for candidate in _icon_candidates():
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        try:
+            if resolved.is_file():
+                return str(resolved)
+        except OSError:
+            continue
+    return None
+
+
+def _set_windows_app_id() -> None:
+    """Стабильный AppUserModelID: без него панель задач может брать чужую иконку."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            APP_USER_MODEL_ID
+        )
+    except Exception:
+        logger.debug("Не удалось задать AppUserModelID", exc_info=True)
+
+
 def main():
     logging.basicConfig(
         level=logging.INFO,
@@ -302,6 +546,16 @@ def main():
         print(f"[ERROR] Frontend file not found at: {html_path}", file=sys.stderr)
         sys.exit(1)
 
+    icon_path = find_app_icon()
+    if icon_path:
+        logger.info("Иконка окна: %s", icon_path)
+    else:
+        logger.warning(
+            "app.ico не найден рядом с программой — окно запустится без иконки"
+        )
+
+    _set_windows_app_id()
+
     html_uri = Path(html_path).resolve().as_uri()
     api = Api()
 
@@ -316,7 +570,9 @@ def main():
     )
 
     api._window_ref = window
-    webview.start(gui="qt", debug=False)
+    # icon= поддерживается Qt-бэкендом pywebview: иконка ставится до показа
+    # окна, поэтому видна и в заголовке, и на панели задач.
+    webview.start(gui="qt", debug=False, icon=icon_path)
 
 
 if __name__ == "__main__":

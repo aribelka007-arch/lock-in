@@ -1,16 +1,54 @@
 import os
 
 
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    """Читает целое из окружения, не падая на битом значении."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
+    """Читает дробное из окружения, не падая на битом значении."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return max(minimum, value)
+
+
 class Config:
     MODE = os.getenv("TEST_MODE", "proxy")
     PROXY_HOST = os.getenv("CLASH_PROXY_HOST", "127.0.0.1")
-    PROXY_PORT = int(os.getenv("CLASH_PROXY_PORT", "7897"))
+    PROXY_PORT = _env_int("CLASH_PROXY_PORT", 7897, minimum=1)
 
     @property
     def PROXY_URL(self) -> str:
         return f"http://{self.PROXY_HOST}:{self.PROXY_PORT}"
 
-    TIMEOUT = int(os.getenv("TEST_TIMEOUT", "5"))
+    # Таймаут чтения одного HTTP-запроса. При смене ноды в TUN первый ответ
+    # может прийти заметно позже обычного, поэтому 10 с вместо прежних 5 с.
+    TIMEOUT = _env_int("TEST_TIMEOUT", 10)
+
+    # Отдельный таймаут установки соединения: если прокси реально не слушает
+    # порт, незачем ждать полный таймаут чтения.
+    CONNECT_TIMEOUT = _env_int("TEST_CONNECT_TIMEOUT", 5)
+
+    # Всего попыток на запрос: 2 = исходная попытка + один повтор после
+    # короткой паузы (лечит обрывы на стыке смены сервера в TUN).
+    RETRY_ATTEMPTS = _env_int("TEST_RETRY_ATTEMPTS", 2)
+
+    # Пауза перед повтором в секундах; растёт линейно с номером попытки.
+    RETRY_BACKOFF = _env_float("TEST_RETRY_BACKOFF", 0.8)
+
     IPINFO_URL = "https://ipinfo.io/json"
 
     SERVICES = [

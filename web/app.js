@@ -44,7 +44,12 @@ onReady(() => {
         statusDot: document.getElementById('status-dot'),
         statusText: document.getElementById('status-text'),
         statusTimestamp: document.getElementById('status-timestamp'),
-        progressFill: document.getElementById('progress-fill')
+        progressFill: document.getElementById('progress-fill'),
+
+        checkAlert: document.getElementById('check-alert'),
+        checkAlertTitle: document.getElementById('check-alert-title'),
+        checkAlertMessage: document.getElementById('check-alert-message'),
+        checkAlertClose: document.getElementById('check-alert-close')
     };
 
     let api = null;
@@ -117,6 +122,36 @@ onReady(() => {
         if (elements.statusTimestamp) elements.statusTimestamp.textContent = new Date().toLocaleTimeString();
     }
 
+    // Плашка ошибки в верхней части окна: видна сразу, без прокрутки вниз.
+    function hideAlert() {
+        if (!elements.checkAlert) return;
+        elements.checkAlert.hidden = true;
+    }
+
+    function showAlert(level, title, message) {
+        if (!elements.checkAlert) return;
+        const safeLevel = level === 'warning' ? 'warning' : 'error';
+        const safeTitle = title || (safeLevel === 'warning' ? 'Замечание проверки' : 'Ошибка проверки');
+        const safeMessage = message || 'Подробности в логе приложения.';
+
+        elements.checkAlert.className = `alert-banner alert-${safeLevel}`;
+        if (elements.checkAlertTitle) elements.checkAlertTitle.textContent = safeTitle;
+        if (elements.checkAlertMessage) {
+            elements.checkAlertMessage.textContent = safeMessage;
+            elements.checkAlertMessage.title = safeMessage;
+        }
+        elements.checkAlert.hidden = false;
+    }
+
+    function applySummary(summary) {
+        if (!summary) return;
+        if (summary.level === 'ok') {
+            hideAlert();
+            return;
+        }
+        showAlert(summary.level, summary.title, summary.detail || summary.message);
+    }
+
     function setChipText(el, text) {
         if (!el) return;
         const value = text || '—';
@@ -127,8 +162,8 @@ onReady(() => {
 
     function renderIpInfo(info) {
         if (!info || !info.success) {
-            setChipText(elements.valIp, info?.error ? 'Ошибка' : '—');
-            setChipText(elements.valLoc, info?.error || 'Нет данных');
+            setChipText(elements.valIp, 'Ошибка');
+            setChipText(elements.valLoc, 'Нет данных');
             setChipText(elements.valOrg, '—');
             setChipText(elements.valLat, '—');
             return;
@@ -320,6 +355,18 @@ onReady(() => {
         }
     });
 
+    // Немедленный сбой (IP/DNS) — показываем, не дожидаясь конца проверки.
+    window.addEventListener('check-alert', (e) => {
+        const detail = e.detail || {};
+        showAlert(detail.level, detail.title, detail.message);
+    });
+
+    // Итоговая сводка: закрашивает/скрывает плашку после завершения.
+    window.addEventListener('check-finished', (e) => {
+        const detail = e.detail || {};
+        if (detail.summary) applySummary(detail.summary);
+    });
+
     function setMode(mode) {
         state.mode = mode;
         [elements.btnDirect, elements.btnProxy, elements.btnAll].forEach((btn) => {
@@ -340,6 +387,7 @@ onReady(() => {
 
         state.isRunning = true;
         state.services = [];
+        hideAlert();
         if (elements.runBtn) elements.runBtn.disabled = true;
 
         const port = parseInt(elements.proxyPort?.value, 10) || 7897;
@@ -361,7 +409,13 @@ onReady(() => {
                 renderServicesNow();
             }
             setProgress(100, false);
-            if (res.ip_info && res.ip_info.success === false) {
+            if (res.summary) {
+                applySummary(res.summary);
+                const statusType = res.summary.level === 'error'
+                    ? 'error'
+                    : (res.summary.level === 'warning' ? 'active' : 'success');
+                setStatus(res.summary.message, statusType);
+            } else if (res.ip_info && res.ip_info.success === false) {
                 setStatus(`Проверка завершена: ${res.ip_info.error || 'не удалось определить IP'}`, 'error');
             } else if (res.dns_info && res.dns_info.success === false) {
                 setStatus(`Проверка завершена, но DNS: ${res.dns_info.detail || 'ошибка'}`, 'error');
@@ -370,14 +424,16 @@ onReady(() => {
             }
         } catch (err) {
             console.error(err);
-            setStatus(`Ошибка: ${err.message || err}`, 'error');
-            renderIpInfo({ success: false, error: err.message || 'Ошибка связи' });
+            const message = (err && (err.message || String(err))) || 'Ошибка связи';
+            showAlert('error', 'Проверка не выполнена', message);
+            setStatus(`Ошибка: ${message}`, 'error');
+            renderIpInfo({ success: false, error: message });
             renderDnsInfo({
                 status: 'Ошибка',
                 mode_label: '—',
                 resolver: '—',
                 latency: null,
-                detail: err.message || 'Ошибка связи'
+                detail: message
             });
             state.services = [];
             renderServicesNow();
@@ -390,6 +446,7 @@ onReady(() => {
 
     if (elements.runBtn) elements.runBtn.addEventListener('click', runCheck);
     if (elements.refreshIpBtn) elements.refreshIpBtn.addEventListener('click', runCheck);
+    if (elements.checkAlertClose) elements.checkAlertClose.addEventListener('click', hideAlert);
 
     if (elements.serviceSearch) {
         elements.serviceSearch.addEventListener('input', (e) => {

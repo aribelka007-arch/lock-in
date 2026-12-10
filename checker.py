@@ -1,4 +1,5 @@
 import ipaddress
+import logging
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -6,6 +7,9 @@ from urllib.parse import urlparse
 import requests
 
 from config import config
+
+
+logger = logging.getLogger("lockin.checker")
 
 
 class Checker:
@@ -16,6 +20,10 @@ class Checker:
     DNS_STATUS_OK = "OK"
     DNS_STATUS_LEAK = "Утечка / Direct"
     DNS_STATUS_ERROR = "Ошибка"
+
+    # Ответы, которые при смене ноды в TUN бывают кратковременными:
+    # шлюз ещё не переключил маршрут и отвечает 502/503/504.
+    RETRYABLE_STATUS_CODES = (502, 503, 504)
 
     PROXY_ERROR_MARKERS = (
         "proxyerror",
@@ -60,9 +68,15 @@ class Checker:
         return None
 
     def _timeout(self):
-        base = getattr(config, "TIMEOUT", 5)
-        connect_t = min(base, 3)
-        return (connect_t, base)
+        """(connect, read) для обычных запросов.
+
+        Connect-таймаут короткий, чтобы быстро показать «прокси не запущен»,
+        read-таймаут длиннее: при переключении ноды в TUN ответ приходит
+        с задержкой, и прежние 5 секунд давали ложные обрывы.
+        """
+        connect_t = max(1, int(getattr(config, "CONNECT_TIMEOUT", 5) or 5))
+        read_t = max(connect_t, int(getattr(config, "TIMEOUT", 10) or 10))
+        return (connect_t, read_t)
 
     def _proxy_label(self) -> str:
         """Короткая подпись прокси для сообщений: 127.0.0.1:7897."""
@@ -75,12 +89,116 @@ class Checker:
         port = parsed.port or config.PROXY_PORT
         return f"{host}:{port}"
 
+    def _retry_attempts(self) -> int:
+        try:
+            return max(1, int(getattr(config, "RETRY_ATTEMPTS", 2) or 1))
+        except (TypeError, ValueError):
+            return 1
+
+    def _retry_backoff(self, attempt: int) -> None:
+        """Короткая пауза перед повтором; не растягивает проверку надолго."""
+        try:
+            base = float(getattr(config, "RETRY_BACKOFF", 0.8) or 0.0)
+        except (TypeError, ValueError):
+            base = 0.0
+        if base <= 0:
+            return
+        time.sleep(min(base * attempt, 3.0))
+
+    @staticmethod
+    def _is_retryable(exc: Exception) -> bool:
+        # SSL-ошибка не лечится повтором: сертификат не появится от ожидания.
+        if isinstance(exc, requests.exceptions.SSLError):
+            return False
+        return isinstance(
+            exc,
+            (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+                requests.exceptions.ChunkedEncodingError,
+            ),
+        )
+
+    @staticmethod
+    def _mark_attempts(exc: Exception, attempts: int) -> None:
+        try:
+            setattr(exc, "_lockin_attempts", attempts)
+        except Exception:
+            # Экземпляры requests-исключений поддерживают атрибуты, но
+            # проверка не должна падать даже на нестандартном исключении.
+            pass
+
+    def _request(
+        self,
+        session: requests.Session,
+        method: str,
+        url: str,
+        **kwargs: Any,
+    ) -> requests.Response:
+        """Запрос с повтором при обрыве/таймауте и кратковременных 502-504.
+
+        Повторяются только транспортные ошибки: осмысленный HTTP-ответ
+        (401, 403, 404 и т. п.) возвращается сразу и не тратит время.
+        """
+        attempts = self._retry_attempts()
+        last_exc: Optional[requests.RequestException] = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                response = session.request(method=method, url=url, **kwargs)
+            except requests.RequestException as exc:
+                last_exc = exc
+                if attempt >= attempts or not self._is_retryable(exc):
+                    self._mark_attempts(exc, attempt)
+                    raise
+                logger.warning(
+                    "Повтор запроса (%s/%s) к %s после ошибки: %s",
+                    attempt,
+                    attempts,
+                    url,
+                    self._raw_error(exc),
+                )
+                self._retry_backoff(attempt)
+                continue
+
+            if (
+                response.status_code in self.RETRYABLE_STATUS_CODES
+                and attempt < attempts
+            ):
+                logger.warning(
+                    "Повтор запроса (%s/%s) к %s после HTTP %s",
+                    attempt,
+                    attempts,
+                    url,
+                    response.status_code,
+                )
+                response.close()
+                self._retry_backoff(attempt)
+                continue
+
+            return response
+
+        # Сюда можно попасть только при attempts <= 0, но оставляем
+        # понятную ошибку вместо неявного None.
+        if last_exc is not None:
+            raise last_exc
+        raise requests.exceptions.ConnectionError(f"Не удалось выполнить запрос: {url}")
+
+    @staticmethod
+    def _attempts_suffix(exc: Exception) -> str:
+        attempts = int(getattr(exc, "_lockin_attempts", 1) or 1)
+        return f" (попыток: {attempts})" if attempts > 1 else ""
+
     def _friendly_connection_error(self, exc: Exception) -> str:
         """Короткое сообщение для UI; полный текст остаётся в raw_error/логах."""
         text = f"{type(exc).__name__}: {exc}".lower()
         using_proxy = self._get_proxies() is not None
         proxy = self._proxy_label()
-        timeout_value = int(getattr(config, "TIMEOUT", 5) or 5)
+        read_timeout_value = max(1, int(getattr(config, "TIMEOUT", 10) or 10))
+        connect_timeout_value = max(
+            1, int(getattr(config, "CONNECT_TIMEOUT", 5) or 5)
+        )
+        suffix = self._attempts_suffix(exc)
 
         connect_timeout = isinstance(exc, requests.exceptions.ConnectTimeout)
         read_timeout = (
@@ -96,47 +214,73 @@ class Checker:
         is_refused = any(marker in text for marker in self.CONNECTION_REFUSED_MARKERS)
         is_reset = any(marker in text for marker in self.CONNECTION_RESET_MARKERS)
 
-        if using_proxy and (is_proxy or is_refused or is_reset or connect_timeout):
-            if connect_timeout:
-                return f"Прокси {proxy} не отвечает (таймаут) — проверь порт и запуск прокси"
-            return f"Прокси {proxy} недоступен — проверь порт и запуск прокси"
+        if using_proxy and connect_timeout:
+            return (
+                f"Прокси {proxy} не отвечает (таймаут {connect_timeout_value} с) — "
+                f"проверь порт и запуск прокси{suffix}"
+            )
+
+        if using_proxy and (is_refused or is_proxy):
+            return (
+                f"Прокси {proxy} недоступен — проверь порт и запуск прокси{suffix}"
+            )
+
+        if using_proxy and (is_reset or read_timeout or is_timeout):
+            return (
+                f"Соединение через прокси {proxy} прервалось — вероятно, нода ещё "
+                f"переключается; повтори проверку{suffix}"
+            )
+
+        if read_timeout:
+            return (
+                f"Сервис не ответил за {read_timeout_value} с — таймаут чтения"
+                f"{suffix}"
+            )
 
         if is_timeout or connect_timeout:
-            if read_timeout:
-                return f"Сервис не ответил за {timeout_value} с — таймаут чтения"
-            return f"Не удалось подключиться за {min(timeout_value, 3)} с — таймаут"
+            return (
+                f"Не удалось подключиться за {connect_timeout_value} с — таймаут"
+                f"{suffix}"
+            )
 
         if is_refused:
-            return "Соединение отклонено — сервис недоступен"
+            return f"Соединение отклонено — сервис недоступен{suffix}"
 
         if is_reset:
-            return "Соединение сброшено — сервис или прокси прервал запрос"
+            return f"Соединение сброшено — сервис или прокси прервал запрос{suffix}"
 
         if any(marker in text for marker in self.NETWORK_ERROR_MARKERS):
-            return "Нет доступа к сети — проверь интернет или DNS"
+            return f"Нет доступа к сети — проверь интернет или DNS{suffix}"
 
         if (
             isinstance(exc, requests.exceptions.SSLError)
             or "ssl" in text
             or "certificate verify failed" in text
         ):
-            return "Ошибка TLS/SSL — не удалось установить защищённое соединение"
+            return (
+                "Ошибка TLS/SSL — не удалось установить защищённое соединение"
+                f"{suffix}"
+            )
 
         if isinstance(exc, requests.exceptions.ConnectionError):
-            return "Ошибка соединения — проверь интернет или прокси"
+            return f"Ошибка соединения — проверь интернет или прокси{suffix}"
 
-        return "Не удалось выполнить запрос — проверь настройки соединения"
+        return f"Не удалось выполнить запрос — проверь настройки соединения{suffix}"
 
     @staticmethod
     def _raw_error(exc: Exception) -> str:
         return f"{type(exc).__name__}: {exc}"
 
     def _dns_timeout(self, short: bool = False):
-        base = max(2, int(getattr(config, "TIMEOUT", 5) or 5))
+        base = max(2, int(getattr(config, "TIMEOUT", 10) or 10))
         if short:
-            # Сравнительный прямой запрос не должен заметно тормозить проверку.
-            base = min(base, 3)
-        return (min(base, 3), base)
+            # Сравнительный прямой запрос не должен заметно тормозить проверку,
+            # но 3 секунд на старте TUN мало — даём до 5.
+            base = min(base, 5)
+        connect_t = min(
+            max(1, int(getattr(config, "CONNECT_TIMEOUT", 5) or 5)), 3
+        )
+        return (connect_t, base)
 
     def _dns_probe(self, proxies: Optional[Dict[str, str]]) -> Dict[str, Any]:
         """Спросить DNS-эхо-сервис, какой резолвер он видит.
@@ -149,7 +293,9 @@ class Checker:
             with requests.Session() as session:
                 # Игнорируем HTTP(S)_PROXY из окружения: режим проверки задаём явно.
                 session.trust_env = False
-                response = session.get(
+                response = self._request(
+                    session,
+                    "GET",
                     self.DNS_ECHO_URL,
                     proxies=proxies,
                     timeout=self._dns_timeout(short=proxies is None),
@@ -251,7 +397,11 @@ class Checker:
                 f"({system_resolver}) — DNS, похоже, резолвится локально"
             )
 
-        if resolver_geo and system_geo and resolver_geo.strip().lower() == system_geo.strip().lower():
+        if (
+            resolver_geo
+            and system_geo
+            and resolver_geo.strip().lower() == system_geo.strip().lower()
+        ):
             return (
                 f"Резолвер через прокси — тот же DNS-провайдер, что и у системы "
                 f"({resolver_geo}) — возможна утечка"
@@ -379,7 +529,9 @@ class Checker:
 
         try:
             with requests.Session() as session:
-                response = session.get(
+                response = self._request(
+                    session,
+                    "GET",
                     config.IPINFO_URL,
                     proxies=proxies,
                     timeout=self._timeout(),
@@ -416,6 +568,15 @@ class Checker:
                 "raw_error": self._raw_error(e),
                 "latency_ms": latency,
             }
+        except Exception as e:
+            logger.exception("Не удалось получить IP")
+            latency = round((time.time() - start_time) * 1000)
+            return {
+                "success": False,
+                "error": "Внутренняя ошибка при получении IP — подробности в логе",
+                "raw_error": self._raw_error(e),
+                "latency_ms": latency,
+            }
 
     def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
         proxies = self._get_proxies()
@@ -426,9 +587,10 @@ class Checker:
         start_time = time.time()
         try:
             with requests.Session() as session:
-                response = session.request(
-                    method=method,
-                    url=url,
+                response = self._request(
+                    session,
+                    method,
+                    url,
                     proxies=proxies,
                     timeout=self._timeout(),
                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
@@ -470,6 +632,21 @@ class Checker:
         except requests.RequestException as e:
             latency = round((time.time() - start_time) * 1000)
             message = self._friendly_connection_error(e)
+            return {
+                "id": service_cfg["id"],
+                "name": service_cfg["name"],
+                "success": False,
+                "unlocked": False,
+                "status_code": 0,
+                "latency_ms": latency,
+                "explanation": message,
+                "error": message,
+                "raw_error": self._raw_error(e),
+            }
+        except Exception as e:
+            logger.exception("Сервис %s: внутренняя ошибка проверки", service_cfg.get("id"))
+            latency = round((time.time() - start_time) * 1000)
+            message = "Внутренняя ошибка проверки — подробности в логе"
             return {
                 "id": service_cfg["id"],
                 "name": service_cfg["name"],
