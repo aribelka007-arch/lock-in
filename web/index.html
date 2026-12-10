@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LOCK.IN</title>
+    <link rel="stylesheet" href="style.css">
+</head>
+<body>
+    <div class="app-container">
+        <header class="app-header">
+            <div class="header-left">
+                <div class="app-brand">
+                    <img src="name_interface.png" alt="LOCK.IN" class="brand-logo">
+                    <span class="app-subtitle">IP &amp; Services Inspector — Mihomo / Clash &amp; Proxy Diagnostics</span>
+                </div>
+            </div>
+            <div class="header-right">
+                <div class="status-badge" id="backend-status">
+                    <span class="pulse-dot"></span>
+                    <span id="backend-status-text">Initializing...</span>
+                </div>
+            </div>
+        </header>
+
+        <section class="controls-panel">
+            <div class="control-group">
+                <label for="proxy-port">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
+                    Порт прокси:
+                </label>
+                <div class="input-wrapper">
+                    <input type="number" id="proxy-port" value="7897" placeholder="7897">
+                </div>
+            </div>
+
+            <div class="control-group">
+                <label for="group-select">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
+                    Группа нод:
+                </label>
+                <div class="input-wrapper">
+                    <input type="text" id="group-select" value="PROXY" placeholder="PROXY">
+                </div>
+            </div>
+
+            <div class="control-group">
+                <label>
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
+                    Режим проверки:
+                </label>
+                <div class="mode-switch">
+                    <button type="button" class="mode-btn active" data-mode="direct" id="btn-direct">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                        Direct
+                    </button>
+                    <button type="button" class="mode-btn" data-mode="proxy" id="btn-proxy">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+                        Proxy
+                    </button>
+                    <button type="button" class="mode-btn" data-mode="all" id="btn-all">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
+                        All Nodes
+                    </button>
+                </div>
+            </div>
+
+            <div class="control-action">
+                <button id="run-btn" class="primary-btn">
+                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                    Запустить проверку
+                </button>
+            </div>
+        </section>
+
+        <div class="info-row">
+            <section class="ip-info-card" id="ip-info-section">
+                <div class="ip-card-header">
+                    <div class="ip-card-title">
+                        <svg class="icon-sm text-sky" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+                        <span>IP Информация и геолокация</span>
+                    </div>
+                    <div class="ip-card-actions">
+                        <button class="icon-btn" id="refresh-ip-btn" title="Обновить IP">
+                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                        </button>
+                    </div>
+                </div>
+
+                <div class="ip-chips-grid">
+                    <div class="ip-chip" id="chip-ip">
+                        <div class="chip-label">IP-адрес</div>
+                        <div class="chip-value mono" id="val-ip">—</div>
+                    </div>
+                    <div class="ip-chip" id="chip-loc">
+                        <div class="chip-label">Локация</div>
+                        <div class="chip-value" id="val-loc">—</div>
+                    </div>
+                    <div class="ip-chip chip-wide" id="chip-org">
+                        <div class="chip-label">Провайдер / ASN</div>
+                        <div class="chip-value" id="val-org">—</div>
+                    </div>
+                    <div class="ip-chip" id="chip-lat">
+                        <div class="chip-label">Задержка IP</div>
+                        <div class="chip-value mono" id="val-lat">—</div>
+                    </div>
+                </div>
+            </section>
+
+            <section class="dns-card" id="dns-card">
+                <div class="dns-card-header">
+                    <div class="ip-card-title">
+                        <svg class="icon-sm text-indigo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+                        <span>Статус DNS</span>
+                    </div>
+                    <span class="badge badge-neutral" id="dns-badge">Не проверено</span>
+                </div>
+
+                <div class="dns-rows">
+                    <div class="dns-row">
+                        <span class="dns-row-label">Режим</span>
+                        <span class="dns-row-value" id="dns-mode">—</span>
+                    </div>
+                    <div class="dns-row">
+                        <span class="dns-row-label">Резолвер</span>
+                        <span class="dns-row-value mono" id="dns-resolver">—</span>
+                    </div>
+                    <div class="dns-row">
+                        <span class="dns-row-label">Задержка</span>
+                        <span class="dns-row-value mono" id="dns-latency">—</span>
+                    </div>
+                </div>
+
+                <div class="dns-detail" id="dns-detail">DNS ещё не проверялся</div>
+            </section>
+        </div>
+
+        <section class="services-section">
+            <div class="section-header">
+                <div class="section-title">
+                    <svg class="icon-sm text-emerald" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
+                    <span>Доступность сервисов</span>
+                    <span class="count-badge" id="services-count">0 / 0</span>
+                </div>
+                <div class="section-filters">
+                    <div class="search-box">
+                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+                        <input type="text" id="service-search" placeholder="Поиск сервиса...">
+                    </div>
+                </div>
+            </div>
+
+            <div class="table-container">
+                <table class="services-table" id="services-table">
+                    <thead>
+                        <tr>
+                            <th style="width: 24%;">Сервис</th>
+                            <th style="width: 20%;">Статус</th>
+                            <th style="width: 14%;">HTTP Код</th>
+                            <th style="width: 14%;">Задержка</th>
+                            <th style="width: 28%;">Подробности / Ошибка</th>
+                        </tr>
+                    </thead>
+                    <tbody id="services-tbody">
+                        <tr>
+                            <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">
+                                Нажмите «Запустить проверку», чтобы протестировать IP и сервисы
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <footer class="app-status-bar">
+            <div class="status-left">
+                <span class="status-indicator" id="status-dot"></span>
+                <span id="status-text">Готов к работе</span>
+            </div>
+            <div class="status-right">
+                <span id="status-timestamp">Ожидание запуска...</span>
+            </div>
+            <div class="progress-bar-container" id="progress-container">
+                <div class="progress-bar-fill" id="progress-fill"></div>
+            </div>
+        </footer>
+    </div>
+
+    <script src="app.js"></script>
+</body>
+</html>

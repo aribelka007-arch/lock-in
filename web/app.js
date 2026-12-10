@@ -1,0 +1,402 @@
+function onReady(fn) {
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', fn);
+    } else {
+        fn();
+    }
+}
+
+onReady(() => {
+    const state = {
+        mode: 'direct',
+        isRunning: false,
+        services: [],
+        filterQuery: '',
+        renderScheduled: false
+    };
+
+    const elements = {
+        proxyPort: document.getElementById('proxy-port'),
+        groupSelect: document.getElementById('group-select'),
+        btnDirect: document.getElementById('btn-direct'),
+        btnProxy: document.getElementById('btn-proxy'),
+        btnAll: document.getElementById('btn-all'),
+        runBtn: document.getElementById('run-btn'),
+        refreshIpBtn: document.getElementById('refresh-ip-btn'),
+        backendStatusText: document.getElementById('backend-status-text'),
+
+        valIp: document.getElementById('val-ip'),
+        valLoc: document.getElementById('val-loc'),
+        valOrg: document.getElementById('val-org'),
+        valLat: document.getElementById('val-lat'),
+
+        dnsCard: document.getElementById('dns-card'),
+        dnsBadge: document.getElementById('dns-badge'),
+        dnsMode: document.getElementById('dns-mode'),
+        dnsResolver: document.getElementById('dns-resolver'),
+        dnsLatency: document.getElementById('dns-latency'),
+        dnsDetail: document.getElementById('dns-detail'),
+
+        servicesCount: document.getElementById('services-count'),
+        servicesTbody: document.getElementById('services-tbody'),
+        serviceSearch: document.getElementById('service-search'),
+
+        statusDot: document.getElementById('status-dot'),
+        statusText: document.getElementById('status-text'),
+        statusTimestamp: document.getElementById('status-timestamp'),
+        progressFill: document.getElementById('progress-fill')
+    };
+
+    let api = null;
+
+    function createMockApi() {
+        return {
+            run_check: async () => {
+                await new Promise((r) => setTimeout(r, 700));
+                return {
+                    ip_info: {
+                        success: true,
+                        ip: '185.220.101.5',
+                        country: 'DE',
+                        city: 'Frankfurt',
+                        asn: 'AS208395 BitLaunch',
+                        latency: 142
+                    },
+                    dns_info: {
+                        success: true,
+                        status: 'OK',
+                        mode: 'proxy',
+                        mode_label: 'через прокси 127.0.0.1:7897',
+                        resolver: '1.1.1.1',
+                        latency: 38,
+                        detail: 'DNS резолвится на стороне прокси — утечки не обнаружено'
+                    },
+                    results: [
+                        { id: 'google', name: 'Google', status: 'Доступен', code: 200, latency: 45, reason: 'OK' },
+                        { id: 'youtube', name: 'YouTube', status: 'Доступен', code: 200, latency: 52, reason: 'OK' }
+                    ]
+                };
+            }
+        };
+    }
+
+    function syncApi() {
+        if (window.pywebview && window.pywebview.api) {
+            api = window.pywebview.api;
+            if (elements.backendStatusText) {
+                elements.backendStatusText.textContent = 'Pywebview Connected';
+            }
+            return true;
+        }
+        if (!api) {
+            api = createMockApi();
+        }
+        if (elements.backendStatusText) {
+            elements.backendStatusText.textContent = 'Browser Mode (Mock)';
+        }
+        return false;
+    }
+
+    syncApi();
+    window.addEventListener('pywebviewready', syncApi);
+
+    function setProgress(percent, indeterminate = false) {
+        if (!elements.progressFill) return;
+        if (indeterminate) {
+            elements.progressFill.className = 'progress-bar-fill indeterminate';
+            elements.progressFill.style.width = '';
+        } else {
+            elements.progressFill.className = 'progress-bar-fill';
+            elements.progressFill.style.width = `${Math.max(0, Math.min(100, percent))}%`;
+        }
+    }
+
+    function setStatus(text, type = 'active') {
+        if (elements.statusText) elements.statusText.textContent = text;
+        if (elements.statusDot) elements.statusDot.className = `status-indicator ${type}`;
+        if (elements.statusTimestamp) elements.statusTimestamp.textContent = new Date().toLocaleTimeString();
+    }
+
+    function setChipText(el, text) {
+        if (!el) return;
+        const value = text || '—';
+        el.textContent = value;
+        // Полный текст доступен по наведению, если он обрезан по строкам
+        el.title = value;
+    }
+
+    function renderIpInfo(info) {
+        if (!info || !info.success) {
+            setChipText(elements.valIp, info?.error ? 'Ошибка' : '—');
+            setChipText(elements.valLoc, info?.error || 'Нет данных');
+            setChipText(elements.valOrg, '—');
+            setChipText(elements.valLat, '—');
+            return;
+        }
+
+        setChipText(elements.valIp, info.ip || '—');
+        const locText = [info.city, info.country].filter(Boolean).join(', ');
+        setChipText(elements.valLoc, locText || '—');
+        setChipText(elements.valOrg, info.asn || info.org || '—');
+        setChipText(elements.valLat, info.latency ? `${info.latency} мс` : '—');
+    }
+
+    const DNS_BADGES = {
+        'OK': 'badge-success',
+        'Утечка / Direct': 'badge-warning',
+        'Ошибка': 'badge-danger',
+        'Проверка...': 'badge-neutral'
+    };
+
+    function renderDnsInfo(info) {
+        if (!elements.dnsCard) return;
+
+        const status = info?.status || (info?.success ? 'OK' : 'Ошибка');
+        const badgeClass = DNS_BADGES[status] || 'badge-danger';
+
+        if (elements.dnsBadge) {
+            elements.dnsBadge.textContent = status;
+            elements.dnsBadge.className = `badge ${badgeClass}`;
+        }
+
+        setChipText(elements.dnsMode, info?.mode_label || info?.mode || '—');
+        setChipText(elements.dnsResolver, info?.resolver || '—');
+
+        const hasLatency = info?.latency !== undefined && info?.latency !== null;
+        setChipText(elements.dnsLatency, hasLatency ? `${info.latency} мс` : '—');
+
+        const detail = info?.detail || info?.error || 'Нет данных';
+        if (elements.dnsDetail) {
+            elements.dnsDetail.textContent = detail;
+            elements.dnsDetail.title = detail;
+            elements.dnsDetail.classList.toggle('is-error', status === 'Ошибка');
+        }
+    }
+
+    function setDnsLoading() {
+        if (!elements.dnsCard) return;
+        renderDnsInfo({
+            status: 'Проверка...',
+            mode_label: '—',
+            resolver: '—',
+            latency: null,
+            detail: 'Проверяю, куда уходят DNS-запросы...'
+        });
+    }
+
+    function escapeHtml(str) {
+        if (str === null || str === undefined) return '';
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
+    const BADGE_CLASSES = ['badge-success', 'badge-warning', 'badge-danger', 'badge-neutral'];
+
+    function resolveBadge(service) {
+        if (!service) return 'badge-neutral';
+        if (BADGE_CLASSES.includes(service.badge)) return service.badge;
+
+        const hasCode = service.code !== undefined && service.code !== null && service.code !== '';
+        const code = hasCode ? Number(service.code) : null;
+        const status = String(service.status || '').toLowerCase();
+
+        if (!hasCode || Number.isNaN(code) || code === 0 || /ошибка/.test(status)) {
+            return 'badge-danger';
+        }
+        if (code === 401) return 'badge-warning';
+        if (code === 403) return 'badge-danger';
+        if (code === 200 || code === 204) return 'badge-success';
+        if (service.unlocked === true) return 'badge-success';
+        if (code >= 300 && code < 400) return 'badge-warning';
+        if (/заблокирован|ограничен/.test(status)) return 'badge-danger';
+        if (/доступен/.test(status)) return 'badge-success';
+        if (code >= 400) return 'badge-warning';
+        return 'badge-neutral';
+    }
+
+    function resolveIndicator(badgeClass) {
+        if (badgeClass === 'badge-success') return 'success';
+        if (badgeClass === 'badge-danger') return 'error';
+        if (badgeClass === 'badge-warning') return 'active';
+        return '';
+    }
+
+    function renderServicesNow() {
+        state.renderScheduled = false;
+        if (!elements.servicesTbody) return;
+
+        const query = state.filterQuery.trim().toLowerCase();
+        const filtered = query
+            ? state.services.filter((s) => (s.name || '').toLowerCase().includes(query))
+            : state.services;
+
+        if (elements.servicesCount) {
+            elements.servicesCount.textContent = `${filtered.length} / ${state.services.length}`;
+        }
+
+        if (filtered.length === 0) {
+            elements.servicesTbody.innerHTML = `
+                <tr>
+                    <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">
+                        Сервисы не найдены или проверка ещё не запускалась
+                    </td>
+                </tr>
+            `;
+            return;
+        }
+
+        elements.servicesTbody.innerHTML = filtered.map((s) => {
+            const statusText = s.status || 'Неизвестно';
+            const badgeClass = resolveBadge(s);
+            const indicatorClass = resolveIndicator(badgeClass);
+            const latencyText = s.latency !== undefined && s.latency !== null ? `${s.latency} ms` : '—';
+            const detailText = s.reason || s.error || '';
+
+            return `
+                <tr>
+                    <td style="font-weight: 500;">${escapeHtml(s.name)}</td>
+                    <td>
+                        <span class="badge ${badgeClass}">
+                            <span class="status-indicator ${indicatorClass}"></span>
+                            ${escapeHtml(statusText)}
+                        </span>
+                    </td>
+                    <td class="mono">${s.code !== undefined && s.code !== null ? escapeHtml(s.code) : '—'}</td>
+                    <td class="mono">${escapeHtml(latencyText)}</td>
+                    <td><div class="cell-details" title="${escapeHtml(detailText)}">${escapeHtml(detailText)}</div></td>
+                </tr>
+            `;
+        }).join('');
+    }
+
+    function scheduleRenderServices() {
+        if (state.renderScheduled) return;
+        state.renderScheduled = true;
+        requestAnimationFrame(renderServicesNow);
+    }
+
+    function showSkeleton() {
+        if (!elements.servicesTbody) return;
+        elements.servicesTbody.innerHTML = `
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-90"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-70"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-60"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-80"></div></td></tr>
+        `;
+    }
+
+    window.addEventListener('check-progress', (e) => {
+        const detail = e.detail || {};
+        syncApi();
+        if (detail.message) setStatus(detail.message, 'active');
+        if (detail.progress !== undefined) setProgress(detail.progress, false);
+        if (detail.ip_info) renderIpInfo(detail.ip_info);
+    });
+
+    window.addEventListener('dns-result', (e) => {
+        const detail = e.detail || {};
+        syncApi();
+        if (detail.dns_info) renderDnsInfo(detail.dns_info);
+        if (detail.message) setStatus(detail.message, 'active');
+        if (detail.progress !== undefined) setProgress(detail.progress, false);
+    });
+
+    window.addEventListener('service-result', (e) => {
+        const detail = e.detail || {};
+        if (detail.service) {
+            const idx = state.services.findIndex((s) => s.id === detail.service.id);
+            if (idx >= 0) {
+                state.services[idx] = detail.service;
+            } else {
+                state.services.push(detail.service);
+            }
+            scheduleRenderServices();
+        }
+        if (detail.progress !== undefined) {
+            setProgress(detail.progress, false);
+        }
+    });
+
+    function setMode(mode) {
+        state.mode = mode;
+        [elements.btnDirect, elements.btnProxy, elements.btnAll].forEach((btn) => {
+            if (btn) btn.classList.remove('active');
+        });
+        if (mode === 'direct' && elements.btnDirect) elements.btnDirect.classList.add('active');
+        if (mode === 'proxy' && elements.btnProxy) elements.btnProxy.classList.add('active');
+        if (mode === 'all' && elements.btnAll) elements.btnAll.classList.add('active');
+    }
+
+    if (elements.btnDirect) elements.btnDirect.addEventListener('click', () => setMode('direct'));
+    if (elements.btnProxy) elements.btnProxy.addEventListener('click', () => setMode('proxy'));
+    if (elements.btnAll) elements.btnAll.addEventListener('click', () => setMode('all'));
+
+    async function runCheck() {
+        if (state.isRunning) return;
+        syncApi();
+
+        state.isRunning = true;
+        state.services = [];
+        if (elements.runBtn) elements.runBtn.disabled = true;
+
+        const port = parseInt(elements.proxyPort?.value, 10) || 7897;
+        const group = elements.groupSelect?.value?.trim() || 'PROXY';
+
+        showSkeleton();
+        setProgress(0, true);
+        setDnsLoading();
+        setStatus(`Запуск проверки (режим: ${state.mode}, порт: ${port})...`, 'active');
+
+        try {
+            const res = await api.run_check(port, group, state.mode);
+            if (!res) throw new Error('Пустой ответ от бэкенда');
+
+            if (res.ip_info) renderIpInfo(res.ip_info);
+            if (res.dns_info) renderDnsInfo(res.dns_info);
+            if (Array.isArray(res.results) && res.results.length > 0) {
+                state.services = res.results;
+                renderServicesNow();
+            }
+            setProgress(100, false);
+            if (res.ip_info && res.ip_info.success === false) {
+                setStatus(`Проверка завершена: ${res.ip_info.error || 'не удалось определить IP'}`, 'error');
+            } else if (res.dns_info && res.dns_info.success === false) {
+                setStatus(`Проверка завершена, но DNS: ${res.dns_info.detail || 'ошибка'}`, 'error');
+            } else {
+                setStatus('Проверка успешно завершена', 'success');
+            }
+        } catch (err) {
+            console.error(err);
+            setStatus(`Ошибка: ${err.message || err}`, 'error');
+            renderIpInfo({ success: false, error: err.message || 'Ошибка связи' });
+            renderDnsInfo({
+                status: 'Ошибка',
+                mode_label: '—',
+                resolver: '—',
+                latency: null,
+                detail: err.message || 'Ошибка связи'
+            });
+            state.services = [];
+            renderServicesNow();
+            setProgress(100, false);
+        } finally {
+            state.isRunning = false;
+            if (elements.runBtn) elements.runBtn.disabled = false;
+        }
+    }
+
+    if (elements.runBtn) elements.runBtn.addEventListener('click', runCheck);
+    if (elements.refreshIpBtn) elements.refreshIpBtn.addEventListener('click', runCheck);
+
+    if (elements.serviceSearch) {
+        elements.serviceSearch.addEventListener('input', (e) => {
+            state.filterQuery = e.target.value || '';
+            scheduleRenderServices();
+        });
+    }
+
+    setStatus('Готов к работе', 'neutral');
+});

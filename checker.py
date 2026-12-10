@@ -1,0 +1,486 @@
+import ipaddress
+import time
+from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
+
+import requests
+
+from config import config
+
+
+class Checker:
+    """Проверка IP и доступности сервисов напрямую или через прокси."""
+
+    # Эхо-сервис, который сообщает, каким резолвером его DNS-запрос был виден.
+    DNS_ECHO_URL = "https://edns.ip-api.com/json"
+    DNS_STATUS_OK = "OK"
+    DNS_STATUS_LEAK = "Утечка / Direct"
+    DNS_STATUS_ERROR = "Ошибка"
+
+    PROXY_ERROR_MARKERS = (
+        "proxyerror",
+        "unable to connect to proxy",
+        "cannot connect to proxy",
+    )
+    CONNECTION_REFUSED_MARKERS = (
+        "10061",
+        "connection refused",
+        "actively refused",
+        "no connection could be made",
+    )
+    CONNECTION_RESET_MARKERS = (
+        "10053",
+        "10054",
+        "connection reset",
+        "connection aborted",
+    )
+    TIMEOUT_MARKERS = (
+        "timed out",
+        "timeout",
+        "10060",
+    )
+    NETWORK_ERROR_MARKERS = (
+        "network is unreachable",
+        "getaddrinfo",
+        "name or service not known",
+        "nodename nor servname",
+        "temporary failure in name resolution",
+    )
+
+    def __init__(self, mode: Optional[str] = None, proxy_url: Optional[str] = None):
+        self.mode = mode if mode is not None else config.MODE
+        self.proxy_url = proxy_url if proxy_url is not None else config.PROXY_URL
+
+    def _get_proxies(self) -> Optional[Dict[str, str]]:
+        if self.mode in ("proxy", "all") and self.proxy_url:
+            return {
+                "http": self.proxy_url,
+                "https": self.proxy_url,
+            }
+        return None
+
+    def _timeout(self):
+        base = getattr(config, "TIMEOUT", 5)
+        connect_t = min(base, 3)
+        return (connect_t, base)
+
+    def _proxy_label(self) -> str:
+        """Короткая подпись прокси для сообщений: 127.0.0.1:7897."""
+        raw = (self.proxy_url or "").strip()
+        if not raw:
+            return f"{config.PROXY_HOST}:{config.PROXY_PORT}"
+
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+        host = parsed.hostname or config.PROXY_HOST
+        port = parsed.port or config.PROXY_PORT
+        return f"{host}:{port}"
+
+    def _friendly_connection_error(self, exc: Exception) -> str:
+        """Короткое сообщение для UI; полный текст остаётся в raw_error/логах."""
+        text = f"{type(exc).__name__}: {exc}".lower()
+        using_proxy = self._get_proxies() is not None
+        proxy = self._proxy_label()
+        timeout_value = int(getattr(config, "TIMEOUT", 5) or 5)
+
+        connect_timeout = isinstance(exc, requests.exceptions.ConnectTimeout)
+        read_timeout = (
+            isinstance(exc, requests.exceptions.ReadTimeout)
+            or "read timed out" in text
+        )
+        is_timeout = isinstance(exc, requests.exceptions.Timeout) or any(
+            marker in text for marker in self.TIMEOUT_MARKERS
+        )
+        is_proxy = isinstance(exc, requests.exceptions.ProxyError) or any(
+            marker in text for marker in self.PROXY_ERROR_MARKERS
+        )
+        is_refused = any(marker in text for marker in self.CONNECTION_REFUSED_MARKERS)
+        is_reset = any(marker in text for marker in self.CONNECTION_RESET_MARKERS)
+
+        if using_proxy and (is_proxy or is_refused or is_reset or connect_timeout):
+            if connect_timeout:
+                return f"Прокси {proxy} не отвечает (таймаут) — проверь порт и запуск прокси"
+            return f"Прокси {proxy} недоступен — проверь порт и запуск прокси"
+
+        if is_timeout or connect_timeout:
+            if read_timeout:
+                return f"Сервис не ответил за {timeout_value} с — таймаут чтения"
+            return f"Не удалось подключиться за {min(timeout_value, 3)} с — таймаут"
+
+        if is_refused:
+            return "Соединение отклонено — сервис недоступен"
+
+        if is_reset:
+            return "Соединение сброшено — сервис или прокси прервал запрос"
+
+        if any(marker in text for marker in self.NETWORK_ERROR_MARKERS):
+            return "Нет доступа к сети — проверь интернет или DNS"
+
+        if (
+            isinstance(exc, requests.exceptions.SSLError)
+            or "ssl" in text
+            or "certificate verify failed" in text
+        ):
+            return "Ошибка TLS/SSL — не удалось установить защищённое соединение"
+
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return "Ошибка соединения — проверь интернет или прокси"
+
+        return "Не удалось выполнить запрос — проверь настройки соединения"
+
+    @staticmethod
+    def _raw_error(exc: Exception) -> str:
+        return f"{type(exc).__name__}: {exc}"
+
+    def _dns_timeout(self, short: bool = False):
+        base = max(2, int(getattr(config, "TIMEOUT", 5) or 5))
+        if short:
+            # Сравнительный прямой запрос не должен заметно тормозить проверку.
+            base = min(base, 3)
+        return (min(base, 3), base)
+
+    def _dns_probe(self, proxies: Optional[Dict[str, str]]) -> Dict[str, Any]:
+        """Спросить DNS-эхо-сервис, какой резолвер он видит.
+
+        proxies=None — запрос идёт напрямую (системный DNS).
+        Иначе — через прокси, то есть имя резолвит уже сам прокси.
+        """
+        start_time = time.time()
+        try:
+            with requests.Session() as session:
+                # Игнорируем HTTP(S)_PROXY из окружения: режим проверки задаём явно.
+                session.trust_env = False
+                response = session.get(
+                    self.DNS_ECHO_URL,
+                    proxies=proxies,
+                    timeout=self._dns_timeout(short=proxies is None),
+                    headers={"User-Agent": "LOCK.IN/1.0"},
+                )
+            latency = round((time.time() - start_time) * 1000)
+        except requests.RequestException as e:
+            return {
+                "ok": False,
+                "resolver": None,
+                "resolver_geo": None,
+                "latency_ms": round((time.time() - start_time) * 1000),
+                "error": self._friendly_connection_error(e),
+                "raw_error": self._raw_error(e),
+            }
+        except Exception as e:  # проверка DNS не должна ронять run_check
+            return {
+                "ok": False,
+                "resolver": None,
+                "resolver_geo": None,
+                "latency_ms": round((time.time() - start_time) * 1000),
+                "error": "Не удалось выполнить DNS-запрос",
+                "raw_error": self._raw_error(e),
+            }
+
+        if response.status_code != 200:
+            return {
+                "ok": False,
+                "resolver": None,
+                "resolver_geo": None,
+                "latency_ms": latency,
+                "error": f"DNS-сервис ответил HTTP {response.status_code}",
+                "raw_error": f"HTTP Error: {response.status_code}",
+            }
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+        dns_data = payload.get("dns") if isinstance(payload, dict) else None
+        resolver = str((dns_data or {}).get("ip") or "").strip()
+        if not resolver:
+            return {
+                "ok": False,
+                "resolver": None,
+                "resolver_geo": None,
+                "latency_ms": latency,
+                "error": "DNS-сервис вернул некорректный ответ",
+                "raw_error": "unexpected JSON payload",
+            }
+
+        geo = str(((dns_data or {}).get("geo") or "")).strip() or None
+        return {
+            "ok": True,
+            "resolver": resolver,
+            "resolver_geo": geo,
+            "latency_ms": latency,
+            "error": None,
+            "raw_error": None,
+        }
+
+    @staticmethod
+    def _is_local_resolver(value: str) -> bool:
+        try:
+            return not ipaddress.ip_address(value).is_global
+        except ValueError:
+            return False
+
+    @classmethod
+    def _dns_leak_reason(
+        cls,
+        resolver: str,
+        resolver_geo: Optional[str],
+        system_resolver: Optional[str],
+        system_geo: Optional[str],
+    ) -> Optional[str]:
+        """Короткая причина «DNS идёт напрямую» или None, если утечки не видно."""
+        if cls._is_local_resolver(resolver):
+            return f"Резолвер {resolver} локальный — DNS, похоже, резолвится системой"
+
+        if not system_resolver:
+            return None
+
+        if resolver == system_resolver:
+            return (
+                f"Резолвер через прокси совпадает с системным ({resolver}) — "
+                "DNS не уходит в туннель"
+            )
+
+        try:
+            same_network = ipaddress.ip_network(
+                f"{resolver}/24", strict=False
+            ) == ipaddress.ip_network(f"{system_resolver}/24", strict=False)
+        except ValueError:
+            same_network = False
+        if same_network:
+            return (
+                f"Резолвер через прокси из той же сети, что и системный "
+                f"({system_resolver}) — DNS, похоже, резолвится локально"
+            )
+
+        if resolver_geo and system_geo and resolver_geo.strip().lower() == system_geo.strip().lower():
+            return (
+                f"Резолвер через прокси — тот же DNS-провайдер, что и у системы "
+                f"({resolver_geo}) — возможна утечка"
+            )
+
+        return None
+
+    def _dns_error_result(
+        self,
+        using_proxy: bool,
+        message: str,
+        latency_ms: Optional[int] = None,
+        raw_error: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        return {
+            "success": False,
+            "status": self.DNS_STATUS_ERROR,
+            "mode": "proxy" if using_proxy else "direct",
+            "mode_label": (
+                f"через прокси {self._proxy_label()}"
+                if using_proxy
+                else "системный (Direct)"
+            ),
+            "resolver": "—",
+            "resolver_geo": None,
+            "system_resolver": None,
+            "latency_ms": latency_ms,
+            "detail": message,
+            "error": message,
+            "raw_error": raw_error,
+        }
+
+    def check_dns(self) -> Dict[str, Any]:
+        """Проверка того, куда уходят DNS-запросы (без TUN, через HTTP-прокси).
+
+        Всегда возвращает словарь, при ошибках — со статусом «Ошибка»
+        и коротким пояснением, без исключений наружу.
+        """
+        try:
+            return self._run_dns_check()
+        except Exception as e:
+            using_proxy = self._get_proxies() is not None
+            return self._dns_error_result(
+                using_proxy,
+                "Не удалось выполнить DNS-проверку — подробности в логе",
+                raw_error=self._raw_error(e),
+            )
+
+    def _run_dns_check(self) -> Dict[str, Any]:
+        proxies = self._get_proxies()
+        using_proxy = proxies is not None
+
+        probe = self._dns_probe(proxies)
+        if not probe.get("ok"):
+            message = probe.get("error") or "Не удалось проверить DNS"
+            return self._dns_error_result(
+                using_proxy,
+                message,
+                latency_ms=probe.get("latency_ms"),
+                raw_error=probe.get("raw_error"),
+            )
+
+        resolver = probe.get("resolver") or "—"
+        geo = probe.get("resolver_geo")
+        latency = probe.get("latency_ms")
+
+        if not using_proxy:
+            return {
+                "success": True,
+                "status": self.DNS_STATUS_OK,
+                "mode": "direct",
+                "mode_label": "системный (Direct)",
+                "resolver": resolver,
+                "resolver_geo": geo,
+                "system_resolver": resolver,
+                "latency_ms": latency,
+                "detail": "DNS идёт напрямую через системный резолвер — для режима Direct это нормально",
+                "error": None,
+                "raw_error": None,
+            }
+
+        # Сравнение с системным резолвером — по возможности (прямой запрос может быть закрыт).
+        system_probe = self._dns_probe(None)
+        system_ok = bool(system_probe.get("ok"))
+        system_resolver = system_probe.get("resolver") if system_ok else None
+        system_geo = system_probe.get("resolver_geo") if system_ok else None
+
+        leak_reason = self._dns_leak_reason(resolver, geo, system_resolver, system_geo)
+        if leak_reason:
+            return {
+                "success": True,
+                "status": self.DNS_STATUS_LEAK,
+                "mode": "proxy",
+                "mode_label": f"через прокси {self._proxy_label()}",
+                "resolver": resolver,
+                "resolver_geo": geo,
+                "system_resolver": system_resolver,
+                "latency_ms": latency,
+                "detail": leak_reason,
+                "error": None,
+                "raw_error": None,
+            }
+
+        detail = "DNS резолвится на стороне прокси — утечки не обнаружено"
+        if not system_resolver:
+            detail += "; сравнить с системным DNS не удалось"
+
+        return {
+            "success": True,
+            "status": self.DNS_STATUS_OK,
+            "mode": "proxy",
+            "mode_label": f"через прокси {self._proxy_label()}",
+            "resolver": resolver,
+            "resolver_geo": geo,
+            "system_resolver": system_resolver,
+            "latency_ms": latency,
+            "detail": detail,
+            "error": None,
+            "raw_error": None,
+        }
+
+    def get_ip_info(self) -> Dict[str, Any]:
+        proxies = self._get_proxies()
+        start_time = time.time()
+
+        try:
+            with requests.Session() as session:
+                response = session.get(
+                    config.IPINFO_URL,
+                    proxies=proxies,
+                    timeout=self._timeout(),
+                    headers={"User-Agent": "ClashUnlockTester/1.0"},
+                )
+            latency = round((time.time() - start_time) * 1000)
+
+            if response.status_code == 200:
+                data = response.json()
+                return {
+                    "success": True,
+                    "ip": data.get("ip", "N/A"),
+                    "city": data.get("city", "N/A"),
+                    "region": data.get("region", "N/A"),
+                    "country": data.get("country", "N/A"),
+                    "org": data.get("org", "N/A"),
+                    "loc": data.get("loc", "N/A"),
+                    "latency_ms": latency,
+                    "error": None,
+                    "raw_error": None,
+                }
+
+            return {
+                "success": False,
+                "error": f"ipinfo.io вернул HTTP {response.status_code}",
+                "raw_error": f"HTTP Error: {response.status_code}",
+                "latency_ms": latency,
+            }
+        except requests.RequestException as e:
+            latency = round((time.time() - start_time) * 1000)
+            return {
+                "success": False,
+                "error": self._friendly_connection_error(e),
+                "raw_error": self._raw_error(e),
+                "latency_ms": latency,
+            }
+
+    def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        proxies = self._get_proxies()
+        url = service_cfg["url"]
+        method = service_cfg.get("method", "GET")
+        expected_statuses = service_cfg.get("expected_statuses", [200])
+
+        start_time = time.time()
+        try:
+            with requests.Session() as session:
+                response = session.request(
+                    method=method,
+                    url=url,
+                    proxies=proxies,
+                    timeout=self._timeout(),
+                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                    allow_redirects=True,
+                )
+            latency = round((time.time() - start_time) * 1000)
+            status_code = response.status_code
+
+            # 401/403 важнее expected_statuses: для Claude/Gemini 403 уже
+            # перечислен в конфиге, но это блокировка, а не доступность.
+            if status_code == 401:
+                explanation = "Доступен (auth) — требуется авторизация"
+                is_unlocked = True
+            elif status_code == 403:
+                explanation = "Заблокирован / Ограничен (403)"
+                is_unlocked = False
+            elif 200 <= status_code < 300:
+                explanation = "Доступен (OK)"
+                is_unlocked = True
+            elif status_code in expected_statuses:
+                explanation = f"Доступен (HTTP {status_code})"
+                is_unlocked = True
+            else:
+                explanation = f"Необычный HTTP статус: {status_code}"
+                is_unlocked = False
+
+            return {
+                "id": service_cfg["id"],
+                "name": service_cfg["name"],
+                "success": True,
+                "unlocked": is_unlocked,
+                "status_code": status_code,
+                "latency_ms": latency,
+                "explanation": explanation,
+                "error": None,
+                "raw_error": None,
+            }
+
+        except requests.RequestException as e:
+            latency = round((time.time() - start_time) * 1000)
+            message = self._friendly_connection_error(e)
+            return {
+                "id": service_cfg["id"],
+                "name": service_cfg["name"],
+                "success": False,
+                "unlocked": False,
+                "status_code": 0,
+                "latency_ms": latency,
+                "explanation": message,
+                "error": message,
+                "raw_error": self._raw_error(e),
+            }
+
+    def check_all_services(self) -> List[Dict[str, Any]]:
+        return [self.check_service(service_cfg) for service_cfg in config.SERVICES]
