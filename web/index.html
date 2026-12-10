@@ -38,8 +38,9 @@
                     <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
                     Порт прокси:
                 </label>
-                <div class="input-wrapper">
-                    <input type="number" id="proxy-port" value="7897" placeholder="7897">
+                <div class="input-wrapper input-with-button">
+                    <input type="number" id="proxy-port" value="10809" placeholder="10809" min="1" max="65535" inputmode="numeric">
+                    <button type="button" class="detect-btn" id="detect-port-btn" title="Найти открытый локальный порт прокси">Авто</button>
                 </div>
             </div>
 
@@ -81,6 +82,13 @@
                 </button>
             </div>
         </section>
+
+        <div class="target-bar">
+            <span class="target-label">Активный прокси:</span>
+            <span class="target-value mono" id="proxy-target">127.0.0.1:10809</span>
+            <span class="target-note" id="proxy-target-note">порт по умолчанию</span>
+            <button type="button" class="ghost-btn" id="diagnostics-btn" title="Скачать/скопировать отчёт и открыть папку логов">Диагностика и логи</button>
+        </div>
 
         <div class="info-row">
             <section class="ip-info-card" id="ip-info-section">
@@ -193,6 +201,23 @@
                 <div class="progress-bar-fill" id="progress-fill"></div>
             </div>
         </footer>
+    </div>
+
+    <div class="modal-backdrop" id="diag-modal" hidden>
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diag-title">
+            <div class="modal-header">
+                <h2 class="modal-title" id="diag-title">Диагностика LOCK.IN</h2>
+                <button type="button" class="alert-close" id="diag-close" aria-label="Закрыть диагностику" title="Закрыть">&times;</button>
+            </div>
+            <p class="modal-description">Отчёт содержит настройки, последний маршрут проверки, итог и хвост лога. При проблемах в TUN или с прокси скопируйте его разработчику.</p>
+            <textarea class="diag-text" id="diag-text" readonly spellcheck="false">Собираю отчёт...</textarea>
+            <div class="modal-actions">
+                <button type="button" class="ghost-btn" id="diag-copy">Скопировать отчёт</button>
+                <button type="button" class="ghost-btn" id="diag-open-log">Открыть папку логов</button>
+                <button type="button" class="primary-btn modal-done" id="diag-done">Закрыть</button>
+            </div>
+            <div class="modal-note" id="diag-note"></div>
+        </div>
     </div>
 
     <script src="app.js"></script>

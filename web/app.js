@@ -14,8 +14,16 @@ onReady(() => {
         filterQuery: '',
         renderScheduled: false,
         // Токен текущего запуска: защищает от опоздавших событий прошлой проверки.
-        runToken: null
+        runToken: null,
+        // Настройки из бэкенда, явность выбора порта и последний маршрут.
+        appInfo: null,
+        portExplicit: false,
+        lastTarget: null,
+        lastDetection: null
     };
+
+    const DEFAULT_PORT = 10809;
+    const PORT_STORAGE_KEY = 'lockin.proxyPort';
 
     // Если бэкенд не ответил за это время, снова включаем кнопку, чтобы
     // пользователь мог повторить проверку без перезапуска приложения.
@@ -24,6 +32,7 @@ onReady(() => {
 
     const elements = {
         proxyPort: document.getElementById('proxy-port'),
+        detectPortBtn: document.getElementById('detect-port-btn'),
         groupSelect: document.getElementById('group-select'),
         btnDirect: document.getElementById('btn-direct'),
         btnProxy: document.getElementById('btn-proxy'),
@@ -31,6 +40,10 @@ onReady(() => {
         runBtn: document.getElementById('run-btn'),
         refreshIpBtn: document.getElementById('refresh-ip-btn'),
         backendStatusText: document.getElementById('backend-status-text'),
+
+        proxyTarget: document.getElementById('proxy-target'),
+        proxyTargetNote: document.getElementById('proxy-target-note'),
+        diagnosticsBtn: document.getElementById('diagnostics-btn'),
 
         valIp: document.getElementById('val-ip'),
         valLoc: document.getElementById('val-loc'),
@@ -56,16 +69,62 @@ onReady(() => {
         checkAlert: document.getElementById('check-alert'),
         checkAlertTitle: document.getElementById('check-alert-title'),
         checkAlertMessage: document.getElementById('check-alert-message'),
-        checkAlertClose: document.getElementById('check-alert-close')
+        checkAlertClose: document.getElementById('check-alert-close'),
+
+        diagModal: document.getElementById('diag-modal'),
+        diagText: document.getElementById('diag-text'),
+        diagCopy: document.getElementById('diag-copy'),
+        diagOpenLog: document.getElementById('diag-open-log'),
+        diagClose: document.getElementById('diag-close'),
+        diagDone: document.getElementById('diag-done'),
+        diagNote: document.getElementById('diag-note')
     };
 
     let api = null;
 
     function createMockApi() {
         return {
+            get_app_info: async () => ({
+                app_name: 'LOCK.IN',
+                version: '1.1.0',
+                default_port: DEFAULT_PORT,
+                proxy_host: '127.0.0.1',
+                proxy_port: DEFAULT_PORT,
+                port_from_env: false,
+                candidates: [10809, 10808, 7897, 2080, 20808, 7890, 1080],
+                default_mode: 'direct',
+                log_path: 'Browser mode: log unavailable',
+                data_dir: 'Browser mode',
+                frozen: false
+            }),
+            detect_proxy_port: async () => ({
+                host: '127.0.0.1',
+                port: DEFAULT_PORT,
+                open_port: DEFAULT_PORT,
+                found: true,
+                auto: true,
+                proxy_url: `http://127.0.0.1:${DEFAULT_PORT}`,
+                proxy_label: `127.0.0.1:${DEFAULT_PORT}`,
+                message: 'Browser mode: демонстрационный прокси',
+                candidates: [DEFAULT_PORT],
+                probes: []
+            }),
+            get_diagnostics_report: async () => (
+                'LOCK.IN 1.1.0 — отчёт диагностики (Browser mode)\n\n' +
+                'Отчёт доступен в приложении: там же есть файл лога в LocalAppData.'
+            ),
+            open_log_folder: async () => false,
             run_check: async () => {
                 await new Promise((r) => setTimeout(r, 700));
                 return {
+                    target: {
+                        mode: 'proxy',
+                        mode_label: 'Proxy (через локальный прокси)',
+                        host: '127.0.0.1',
+                        port: DEFAULT_PORT,
+                        proxy_label: `127.0.0.1:${DEFAULT_PORT}`,
+                        port_open: true
+                    },
                     ip_info: {
                         success: true,
                         ip: '185.220.101.5',
@@ -78,7 +137,7 @@ onReady(() => {
                         success: true,
                         status: 'OK',
                         mode: 'proxy',
-                        mode_label: 'через прокси 127.0.0.1:7897',
+                        mode_label: `через прокси 127.0.0.1:${DEFAULT_PORT}`,
                         resolver: '1.1.1.1',
                         latency: 38,
                         detail: 'DNS резолвится на стороне прокси — утечки не обнаружено'
@@ -111,6 +170,302 @@ onReady(() => {
 
     syncApi();
     window.addEventListener('pywebviewready', syncApi);
+
+    function parsePort(value, fallback = DEFAULT_PORT) {
+        const raw = String(value === null || value === undefined ? '' : value).trim();
+        if (!raw) return fallback;
+        const parsed = Number(raw);
+        if (!Number.isFinite(parsed)) return fallback;
+        const port = Math.trunc(parsed);
+        if (port < 1) return fallback;
+        return Math.min(port, 65535);
+    }
+
+    function readStoredPort() {
+        try {
+            const raw = window.localStorage.getItem(PORT_STORAGE_KEY);
+            if (!raw) return null;
+            const port = parseInt(raw, 10);
+            return Number.isFinite(port) && port >= 1 && port <= 65535 ? port : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function saveStoredPort(port) {
+        try {
+            window.localStorage.setItem(PORT_STORAGE_KEY, String(port));
+        } catch (err) {
+            // localStorage может быть недоступен в file:// — порт всё равно работает.
+        }
+    }
+
+    function clearStoredPort() {
+        try {
+            window.localStorage.removeItem(PORT_STORAGE_KEY);
+        } catch (err) {
+            // Игнорируем: это только удобство, а не обязательная настройка.
+        }
+    }
+
+    function setPortValue(value, explicit) {
+        const port = parsePort(value, DEFAULT_PORT);
+        if (elements.proxyPort) elements.proxyPort.value = String(port);
+        state.portExplicit = Boolean(explicit);
+        state.lastTarget = null;
+        updateTargetPreview();
+        return port;
+    }
+
+    function setDetectBusy(busy) {
+        if (!elements.detectPortBtn) return;
+        elements.detectPortBtn.disabled = Boolean(busy);
+        elements.detectPortBtn.textContent = busy ? 'Поиск...' : 'Авто';
+        elements.detectPortBtn.setAttribute('aria-busy', busy ? 'true' : 'false');
+    }
+
+    // Показывает, куда реально уйдут запросы в выбранном режиме.
+    function updateTargetPreview(target) {
+        if (!elements.proxyTarget) return;
+        const info = target || state.lastTarget;
+        const noteEl = elements.proxyTargetNote;
+        const setNote = (text, warning) => {
+            if (!noteEl) return;
+            noteEl.textContent = text;
+            noteEl.classList.toggle('is-warning', Boolean(warning));
+        };
+
+        if (state.mode === 'direct') {
+            elements.proxyTarget.textContent = 'Напрямую (Direct)';
+            setNote('прокси не используется; запросы идут по системному маршруту (включая TUN, если он включён)', false);
+            return;
+        }
+
+        const fallbackPort = parsePort(elements.proxyPort?.value, 0) || DEFAULT_PORT;
+        const port = info && info.port ? info.port : fallbackPort;
+        const host = (info && info.host) || (state.appInfo && state.appInfo.proxy_host) || '127.0.0.1';
+        const label = (info && info.proxy_label) || `${host}:${port}`;
+        elements.proxyTarget.textContent = label;
+
+        const modeNote = state.mode === 'all'
+            ? 'All Nodes сейчас работает как Proxy'
+            : 'HTTP-прокси';
+        if (info && info.port_open === false) {
+            setNote('не найден — проверьте порт в клиенте или выберите Direct', true);
+        } else if (info && info.port_open === true) {
+            setNote(`${modeNote} · порт открыт`, false);
+        } else {
+            setNote(`${modeNote} · порт будет проверен при запуске`, false);
+        }
+    }
+
+    function targetFromDetection(result) {
+        if (!result) return null;
+        const port = parsePort(result.port, DEFAULT_PORT);
+        const host = result.host || (state.appInfo && state.appInfo.proxy_host) || '127.0.0.1';
+        return {
+            mode: state.mode,
+            host,
+            port,
+            proxy_label: result.proxy_label || `${host}:${port}`,
+            port_open: result.found,
+            auto: true,
+            message: result.message || ''
+        };
+    }
+
+    // Серверный target — источник правды: он учитывает реально выбранный
+    // (или автоматически найденный) порт. Явный порт пользователя не трогаем.
+    function applyServerTarget(target) {
+        if (!target) return;
+        state.lastTarget = target;
+        if (target.auto && target.port && elements.proxyPort) {
+            elements.proxyPort.value = String(parsePort(target.port, DEFAULT_PORT));
+            state.portExplicit = false;
+        }
+        updateTargetPreview(target);
+    }
+
+    async function detectPort(options = {}) {
+        const announce = options.announce !== false;
+        syncApi();
+        if (!api || typeof api.detect_proxy_port !== 'function') {
+            if (announce) {
+                showAlert('warning', 'Автоопределение недоступно', 'Откройте приложение LOCK.IN: в браузере локальные порты не проверяются.');
+            }
+            return null;
+        }
+
+        setDetectBusy(true);
+        if (announce) setStatus('Ищу локальный прокси на 127.0.0.1...', 'active');
+        try {
+            const result = await api.detect_proxy_port();
+            state.lastDetection = result || null;
+            state.portExplicit = false;
+            clearStoredPort();
+
+            const port = parsePort(result && result.port, DEFAULT_PORT);
+            if (elements.proxyPort) elements.proxyPort.value = String(port);
+            state.lastTarget = targetFromDetection(result);
+            updateTargetPreview();
+
+            if (result && result.found) {
+                const label = (state.lastTarget && state.lastTarget.proxy_label) || `127.0.0.1:${port}`;
+                setStatus(`Прокси найден: ${label}`, 'success');
+            } else {
+                const message = (result && result.message)
+                    || `Локальный прокси не найден. Оставлен порт ${port}: проверьте порт в клиенте или выберите режим Direct.`;
+                setStatus(`Локальный прокси не найден — оставлен порт ${port}`, 'active');
+                if (announce) showAlert('warning', 'Локальный прокси не найден', message);
+            }
+            return result;
+        } catch (err) {
+            const message = (err && (err.message || String(err))) || 'Ошибка автоподбора';
+            setStatus(`Не удалось определить порт: ${message}`, 'error');
+            if (announce) showAlert('error', 'Автоопределение порта не выполнено', message);
+            return null;
+        } finally {
+            setDetectBusy(false);
+        }
+    }
+
+    function waitForBackend(timeoutMs = 3000) {
+        if (window.pywebview && window.pywebview.api) {
+            syncApi();
+            return Promise.resolve(true);
+        }
+        return new Promise((resolve) => {
+            let settled = false;
+            const finish = (ok) => {
+                if (settled) return;
+                settled = true;
+                window.removeEventListener('pywebviewready', onReady);
+                resolve(ok);
+            };
+            const onReady = () => {
+                syncApi();
+                finish(Boolean(window.pywebview && window.pywebview.api));
+            };
+            window.addEventListener('pywebviewready', onReady);
+            setTimeout(() => {
+                syncApi();
+                finish(Boolean(window.pywebview && window.pywebview.api));
+            }, timeoutMs);
+        });
+    }
+
+    async function initialize() {
+        await waitForBackend();
+        syncApi();
+
+        let info = null;
+        try {
+            if (api && typeof api.get_app_info === 'function') {
+                info = await api.get_app_info();
+            }
+        } catch (err) {
+            console.warn('Не удалось получить настройки приложения:', err);
+        }
+        state.appInfo = info || {};
+        const defaultPort = parsePort(state.appInfo.default_port, DEFAULT_PORT);
+        const savedPort = readStoredPort();
+
+        if (savedPort !== null) {
+            setPortValue(savedPort, true);
+            setStatus(`Порт прокси сохранён вручную: ${savedPort}`, 'neutral');
+        } else if (state.appInfo.port_from_env) {
+            const envPort = parsePort(state.appInfo.proxy_port, defaultPort);
+            setPortValue(envPort, true);
+            setStatus(`Порт прокси из CLASH_PROXY_PORT: ${envPort}`, 'neutral');
+        } else {
+            setPortValue(defaultPort, false);
+            await detectPort({ announce: false });
+        }
+        updateTargetPreview();
+    }
+
+    function setDiagNote(text, isError) {
+        if (!elements.diagNote) return;
+        elements.diagNote.textContent = text || '';
+        elements.diagNote.classList.toggle('is-error', Boolean(isError));
+    }
+
+    function closeDiagnostics() {
+        if (elements.diagModal) elements.diagModal.hidden = true;
+    }
+
+    async function openDiagnostics() {
+        if (!elements.diagModal) return;
+        elements.diagModal.hidden = false;
+        setDiagNote('');
+        if (elements.diagText) elements.diagText.value = 'Собираю отчёт...';
+        syncApi();
+        try {
+            if (!api || typeof api.get_diagnostics_report !== 'function') {
+                throw new Error('Диагностика доступна только в приложении LOCK.IN');
+            }
+            const report = await api.get_diagnostics_report();
+            if (elements.diagText) elements.diagText.value = report || 'Отчёт пуст';
+        } catch (err) {
+            const message = (err && (err.message || String(err))) || 'Не удалось собрать отчёт';
+            if (elements.diagText) elements.diagText.value = `Ошибка: ${message}`;
+            setDiagNote(message, true);
+        }
+    }
+
+    async function copyDiagnostics() {
+        const text = elements.diagText ? elements.diagText.value : '';
+        if (!text) {
+            setDiagNote('Отчёт ещё не готов', true);
+            return;
+        }
+
+        let copied = false;
+        try {
+            if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+                await navigator.clipboard.writeText(text);
+                copied = true;
+            }
+        } catch (err) {
+            copied = false;
+        }
+
+        if (!copied) {
+            try {
+                elements.diagText.focus();
+                elements.diagText.select();
+                copied = document.execCommand('copy');
+            } catch (err) {
+                copied = false;
+            }
+        }
+
+        setDiagNote(
+            copied
+                ? 'Отчёт скопирован в буфер обмена.'
+                : 'Не удалось скопировать автоматически: текст выделен, нажмите Ctrl+C.',
+            !copied
+        );
+    }
+
+    async function openLogFolder() {
+        syncApi();
+        try {
+            if (!api || typeof api.open_log_folder !== 'function') {
+                throw new Error('Открытие папки логов доступно только в приложении LOCK.IN');
+            }
+            const opened = await api.open_log_folder();
+            if (opened) {
+                setDiagNote('Папка логов открыта в проводнике.');
+            } else {
+                const path = (state.appInfo && state.appInfo.log_path) || 'см. отчёт выше';
+                setDiagNote(`Не удалось открыть папку автоматически. Лог: ${path}`, true);
+            }
+        } catch (err) {
+            const message = (err && (err.message || String(err))) || 'Не удалось открыть папку логов';
+            setDiagNote(message, true);
+        }
+    }
 
     function setProgress(percent, indeterminate = false) {
         if (!elements.progressFill) return;
@@ -350,6 +705,17 @@ onReady(() => {
         const detail = e.detail || {};
         if (isStaleRun(detail)) return;
         syncApi();
+        if (detail.target) {
+            applyServerTarget(detail.target);
+            if (detail.target.mode !== 'direct' && detail.target.port_open === false) {
+                showAlert(
+                    'warning',
+                    'Локальный прокси не найден',
+                    detail.target.message
+                        || 'Порт не отвечает: проверьте, запущен ли клиент и совпадает ли порт, либо выберите режим Direct.'
+                );
+            }
+        }
         if (detail.message) setStatus(detail.message, 'active');
         if (detail.progress !== undefined) setProgress(detail.progress, false);
         if (detail.ip_info) renderIpInfo(detail.ip_info);
@@ -403,11 +769,48 @@ onReady(() => {
         if (mode === 'direct' && elements.btnDirect) elements.btnDirect.classList.add('active');
         if (mode === 'proxy' && elements.btnProxy) elements.btnProxy.classList.add('active');
         if (mode === 'all' && elements.btnAll) elements.btnAll.classList.add('active');
+        updateTargetPreview();
     }
 
     if (elements.btnDirect) elements.btnDirect.addEventListener('click', () => setMode('direct'));
     if (elements.btnProxy) elements.btnProxy.addEventListener('click', () => setMode('proxy'));
     if (elements.btnAll) elements.btnAll.addEventListener('click', () => setMode('all'));
+
+    if (elements.proxyPort) {
+        elements.proxyPort.addEventListener('input', () => {
+            state.portExplicit = true;
+            state.lastTarget = null;
+            state.lastDetection = null;
+            updateTargetPreview();
+        });
+        elements.proxyPort.addEventListener('change', () => {
+            const port = parsePort(elements.proxyPort.value, DEFAULT_PORT);
+            elements.proxyPort.value = String(port);
+            state.portExplicit = true;
+            saveStoredPort(port);
+            updateTargetPreview();
+        });
+    }
+    if (elements.detectPortBtn) {
+        elements.detectPortBtn.addEventListener('click', () => detectPort({ announce: true }));
+    }
+    if (elements.diagnosticsBtn) {
+        elements.diagnosticsBtn.addEventListener('click', openDiagnostics);
+    }
+    if (elements.diagClose) elements.diagClose.addEventListener('click', closeDiagnostics);
+    if (elements.diagDone) elements.diagDone.addEventListener('click', closeDiagnostics);
+    if (elements.diagCopy) elements.diagCopy.addEventListener('click', copyDiagnostics);
+    if (elements.diagOpenLog) elements.diagOpenLog.addEventListener('click', openLogFolder);
+    if (elements.diagModal) {
+        elements.diagModal.addEventListener('click', (e) => {
+            if (e.target === elements.diagModal) closeDiagnostics();
+        });
+    }
+    document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && elements.diagModal && !elements.diagModal.hidden) {
+            closeDiagnostics();
+        }
+    });
 
     async function runCheck() {
         if (state.isRunning) return;
@@ -420,8 +823,13 @@ onReady(() => {
         hideAlert();
         if (elements.runBtn) elements.runBtn.disabled = true;
 
-        const port = parseInt(elements.proxyPort?.value, 10) || 7897;
+        const port = parsePort(elements.proxyPort?.value, 0);
         const group = elements.groupSelect?.value?.trim() || 'PROXY';
+        if (state.portExplicit && port > 0) saveStoredPort(port);
+        const modeLabel = state.mode === 'proxy'
+            ? 'Proxy'
+            : (state.mode === 'all' ? 'All Nodes' : 'Direct');
+        const portLabel = port > 0 ? `порт ${port}` : 'порт будет определён автоматически';
 
         // Старые значения стираем сразу: иначе до конца проверки в окне
         // висит IP предыдущей ноды и кажется, что маршрут не переключился.
@@ -430,7 +838,8 @@ onReady(() => {
         showSkeleton();
         setProgress(0, true);
         setDnsLoading();
-        setStatus(`Запуск проверки (режим: ${state.mode}, порт: ${port})...`, 'active');
+        updateTargetPreview();
+        setStatus(`Запуск проверки (режим: ${modeLabel}, ${portLabel})...`, 'active');
 
         // Страховка от зависшего запроса: через две минуты возвращаем
         // управление в окно, чтобы проверку можно было повторить без
@@ -459,6 +868,9 @@ onReady(() => {
             if (state.runToken !== runToken) return; // запуск уже неактуален
             if (!res) throw new Error('Пустой ответ от бэкенда');
 
+            if (res.target) {
+                applyServerTarget(res.target);
+            }
             if (res.ip_info) renderIpInfo(res.ip_info);
             if (res.dns_info) renderDnsInfo(res.dns_info);
             // Пустой список — тоже валидный результат (например, фатальная
@@ -479,6 +891,20 @@ onReady(() => {
                 setStatus(`Проверка завершена, но DNS: ${res.dns_info.detail || 'ошибка'}`, 'error');
             } else {
                 setStatus('Проверка успешно завершена', 'success');
+            }
+
+            if (
+                res.target
+                && res.target.mode !== 'direct'
+                && res.target.port_open === false
+                && (!res.summary || res.summary.level === 'ok')
+            ) {
+                showAlert(
+                    'warning',
+                    'Локальный прокси не найден',
+                    res.target.message
+                        || 'Порт не отвечает: проверьте, запущен ли клиент и совпадает ли порт, либо выберите режим Direct.'
+                );
             }
         } catch (err) {
             if (state.runToken !== runToken) return;
@@ -518,4 +944,5 @@ onReady(() => {
     }
 
     setStatus('Готов к работе', 'neutral');
+    initialize();
 });

@@ -1,8 +1,11 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
+import platform
 import sys
 import threading
 import time
@@ -11,7 +14,8 @@ from typing import Any, Dict, List, Optional
 import webview
 
 from checker import Checker
-from config import config
+from config import APP_VERSION, config
+from proxy_port import detect_open_proxy_port, proxy_target, resolve_proxy_port
 
 
 logger = logging.getLogger("lockin")
@@ -19,6 +23,10 @@ logger = logging.getLogger("lockin")
 APP_NAME = "LOCK.IN"
 APP_USER_MODEL_ID = "LOCK.IN.IPInspector"
 DATA_DIR_NAME = "qtw_data"
+LOG_DIR_NAME = "logs"
+LOG_FILENAME = "lockin.log"
+LOG_MAX_BYTES = 1_000_000
+LOG_BACKUP_COUNT = 3
 ICON_FILENAME = "app.ico"
 
 
@@ -31,6 +39,11 @@ class Api:
         # сессии предыдущего и не оставить сокеты на старом маршруте TUN.
         self._check_lock = threading.Lock()
         self._active_checker: Optional[Checker] = None
+        # Последние данные для отчёта диагностики: что и куда проверяли.
+        self._last_target: Optional[Dict[str, Any]] = None
+        self._last_summary: Optional[Dict[str, Any]] = None
+        self._last_error: Optional[str] = None
+        self._last_detection: Optional[Dict[str, Any]] = None
 
     def _emit(
         self,
@@ -180,7 +193,7 @@ class Api:
 
     def run_check(
         self,
-        port: int = 7897,
+        port: Optional[int] = None,
         group: str = "PROXY",
         mode: str = "direct",
         run_token: str = "",
@@ -189,20 +202,45 @@ class Api:
 
         run_token приходит из интерфейса и уходит обратно в каждом событии,
         чтобы UI мог отбросить опоздавшие события предыдущего запуска.
+
+        port=None (или 0) означает «порт не выбран явно»: выполняется
+        безопасный автоподбор локального прокси, а при неудаче остаётся
+        10809 из конфига.
         """
         token = str(run_token or "")
         checker: Optional[Checker] = None
+        target: Optional[Dict[str, Any]] = None
         try:
-            _proxy_port, proxy_url, mode = self._prepare_target(port, mode)
+            _proxy_port, proxy_url, mode, target = self._prepare_target(port, mode)
+            self._last_target = target
+            self._last_summary = None
+            self._last_error = None
+
+            using_proxy = mode in ("proxy", "all")
+            logger.info(
+                "Старт проверки: режим=%s, прокси=%s, группа=%s, run=%s",
+                target.get("mode_label"),
+                target.get("proxy_label") if using_proxy else "—",
+                group,
+                token or "—",
+            )
+            if using_proxy and target.get("port_open") is False:
+                logger.warning(
+                    "Локальный прокси %s не отвечает: %s",
+                    target.get("proxy_label"),
+                    target.get("message"),
+                )
+
             checker = Checker(mode=mode, proxy_url=proxy_url)
             self._activate_checker(checker)
-            return self._run_check(checker, group, mode, token)
+            return self._run_check(checker, group, mode, token, target)
         except Exception:
             logger.exception("Проверка прервана необработанной ошибкой")
             message = (
                 "Проверка не выполнена из-за внутренней ошибки — "
                 "подробности в логе приложения"
             )
+            self._last_error = message
             summary = self._fatal_summary(message)
             self._emit(
                 "check-finished",
@@ -225,6 +263,7 @@ class Api:
                 },
                 "results": [],
                 "summary": summary,
+                "target": target,
             }
         finally:
             if checker is not None:
@@ -232,14 +271,11 @@ class Api:
 
     @staticmethod
     def _prepare_target(port, mode):
-        try:
-            proxy_port = int(port)
-        except (TypeError, ValueError):
-            proxy_port = 7897
-        proxy_port = max(1, min(65535, proxy_port))
+        """Определяет режим, порт и адрес прокси, не затирая выбор пользователя."""
         if mode not in ("direct", "proxy", "all"):
             mode = "direct"
-        return proxy_port, f"http://127.0.0.1:{proxy_port}", mode
+        target = proxy_target(port, host=config.PROXY_HOST, mode=mode)
+        return target["port"], target["proxy_url"], mode, target
 
     def _activate_checker(self, checker: Checker) -> None:
         """Закрывает сессии предыдущего запуска перед новым.
@@ -271,19 +307,86 @@ class Api:
     def shutdown(self) -> None:
         self.cancel_check()
 
+    def detect_proxy_port(self) -> Dict[str, Any]:
+        """Автоподбор локального прокси по популярным портам.
+
+        Всегда безопасен: проверяется только loopback и короткий список
+        кандидатов. Результат пишется в лог для разбора проблем с TUN.
+        """
+        result = detect_open_proxy_port(host=config.PROXY_HOST)
+        self._last_detection = result
+        return result
+
+    def probe_proxy_port(self, port: Optional[int] = None) -> Dict[str, Any]:
+        """Проверяет конкретный порт, не подменяя его найденным.
+
+        Нужен интерфейсу, чтобы показать состояние явно выбранного порта.
+        """
+        result = resolve_proxy_port(port, host=config.PROXY_HOST, probe=True)
+        self._last_detection = result
+        return result
+
+    def get_app_info(self) -> Dict[str, Any]:
+        """Настройки по умолчанию для интерфейса."""
+        target = proxy_target(None, host=config.PROXY_HOST, mode="direct")
+        default_mode = config.MODE if config.MODE in ("direct", "proxy", "all") else "direct"
+        return {
+            "app_name": APP_NAME,
+            "version": APP_VERSION,
+            "default_port": int(getattr(config, "DEFAULT_PROXY_PORT", 10809)),
+            "proxy_host": target["host"],
+            "proxy_port": int(getattr(config, "PROXY_PORT", 10809)),
+            "port_from_env": bool(getattr(config, "PROXY_PORT_FROM_ENV", False)),
+            "candidates": list(getattr(config, "PROXY_PORT_CANDIDATES", ())),
+            "default_mode": default_mode,
+            "log_path": str(get_log_path()),
+            "data_dir": str(get_data_dir()),
+            "frozen": bool(getattr(sys, "frozen", False)),
+        }
+
+    def get_diagnostics_report(self) -> str:
+        """Текстовый отчёт для кнопки «Диагностика и логи»."""
+        return build_diagnostics_report(
+            last_target=self._last_target,
+            last_summary=self._last_summary,
+            last_error=self._last_error,
+            last_detection=self._last_detection,
+        )
+
+    def open_log_folder(self) -> bool:
+        """Открывает папку с логом в проводнике Windows."""
+        log_dir = get_log_dir()
+        try:
+            if not hasattr(os, "startfile"):
+                logger.warning("Открытие папки логов не поддерживается на этой ОС")
+                return False
+            os.startfile(str(log_dir))
+            logger.info("Открыта папка логов: %s", log_dir)
+            return True
+        except OSError as exc:
+            logger.warning("Не удалось открыть папку логов %s: %s", log_dir, exc)
+            return False
+
     def _run_check(
         self,
         checker: Checker,
         group: str,
         mode: str,
         run_token: str,
+        target: Optional[Dict[str, Any]] = None,
     ):
+        route_label = (
+            target.get("proxy_label")
+            if target and target.get("mode") in ("proxy", "all")
+            else "Direct"
+        )
         self._emit(
             "check-progress",
             {
                 "step": "ip",
-                "message": f"Получение IP ({mode}, {group})...",
+                "message": f"Получение IP ({route_label}, {group})...",
                 "progress": 10,
+                "target": target,
             },
             force=True,
             run_id=run_token,
@@ -507,6 +610,12 @@ class Api:
         ]
 
         summary = self._build_summary(ip_info, dns_info, ordered_results)
+        self._last_summary = summary
+        logger.info(
+            "Проверка завершена: %s (прокси: %s)",
+            summary.get("detail"),
+            route_label,
+        )
         self._emit(
             "check-finished",
             {"summary": summary, "progress": 100},
@@ -520,6 +629,7 @@ class Api:
             "dns_info": dns_info,
             "results": ordered_results,
             "summary": summary,
+            "target": target,
         }
 
 
@@ -535,6 +645,23 @@ def app_dir() -> Path:
     return Path(__file__).resolve().parent
 
 
+def _try_mkdir(path: Path) -> bool:
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _local_app_root() -> Optional[Path]:
+    """%LOCALAPPDATA%\\LOCK.IN или None, если папку создать нельзя."""
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if not local_app_data:
+        return None
+    root = Path(local_app_data) / APP_NAME
+    return root if _try_mkdir(root) else None
+
+
 def get_data_dir() -> Path:
     """Рабочая папка вне каталога программы.
 
@@ -543,18 +670,148 @@ def get_data_dir() -> Path:
     Если LOCALAPPDATA не задана или папку не удалось создать — .qtw_data
     рядом с программой.
     """
-    local_app_data = os.environ.get("LOCALAPPDATA")
-    if local_app_data:
-        candidate = Path(local_app_data) / APP_NAME / DATA_DIR_NAME
-        try:
-            candidate.mkdir(parents=True, exist_ok=True)
+    root = _local_app_root()
+    if root is not None:
+        candidate = root / DATA_DIR_NAME
+        if _try_mkdir(candidate):
             return candidate
-        except OSError:
-            pass
 
     fallback = app_dir() / ".qtw_data"
-    fallback.mkdir(parents=True, exist_ok=True)
+    _try_mkdir(fallback)
     return fallback
+
+
+def get_log_dir() -> Path:
+    """Папка логов: %LOCALAPPDATA%\\LOCK.IN\\logs.
+
+    Логи лежат отдельно от qtw_data, чтобы пользователь мог удалить кеш
+    WebEngine, не теряя историю диагностики.
+    """
+    root = _local_app_root()
+    if root is not None:
+        candidate = root / LOG_DIR_NAME
+        if _try_mkdir(candidate):
+            return candidate
+
+    fallback = app_dir() / ".qtw_data" / LOG_DIR_NAME
+    _try_mkdir(fallback)
+    return fallback
+
+
+def get_log_path() -> Path:
+    return get_log_dir() / LOG_FILENAME
+
+
+def setup_logging() -> Optional[Path]:
+    """Логирует в консоль и в ротируемый файл в LocalAppData.
+
+    Возвращает путь к файлу лога или None, если файл открыть не удалось.
+    """
+    root = logging.getLogger()
+    root.setLevel(logging.INFO)
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+    )
+
+    # Повторный вызов (например, из тестов) не должен плодить обработчики.
+    for handler in list(root.handlers):
+        if getattr(handler, "_lockin_handler", False):
+            root.removeHandler(handler)
+            try:
+                handler.close()
+            except Exception:
+                pass
+
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    console._lockin_handler = True  # type: ignore[attr-defined]
+    root.addHandler(console)
+
+    log_path = get_log_path()
+    try:
+        file_handler = RotatingFileHandler(
+            log_path,
+            maxBytes=LOG_MAX_BYTES,
+            backupCount=LOG_BACKUP_COUNT,
+            encoding="utf-8",
+        )
+        file_handler.setFormatter(formatter)
+        file_handler._lockin_handler = True  # type: ignore[attr-defined]
+        root.addHandler(file_handler)
+        return log_path
+    except OSError as exc:
+        logger.warning("Не удалось открыть файл лога %s: %s", log_path, exc)
+        return None
+
+
+def _tail_text(path: Path, max_lines: int = 120, max_chars: int = 20000) -> str:
+    try:
+        if not path.is_file():
+            return ""
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            lines = handle.readlines()
+    except OSError:
+        return ""
+
+    tail = "".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail.rstrip()
+
+
+def _json_block(value: Any) -> str:
+    if not value:
+        return "—"
+    try:
+        return json.dumps(value, ensure_ascii=False, indent=2, default=str)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def build_diagnostics_report(
+    last_target: Optional[Dict[str, Any]] = None,
+    last_summary: Optional[Dict[str, Any]] = None,
+    last_error: Optional[str] = None,
+    last_detection: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Понятный отчёт: настройки, последний маршрут, итог и хвост лога."""
+    log_path = get_log_path()
+    candidates = ", ".join(
+        str(port) for port in getattr(config, "PROXY_PORT_CANDIDATES", ())
+    )
+    lines = [
+        f"LOCK.IN {APP_VERSION} — отчёт диагностики",
+        f"Время: {datetime.now().astimezone().isoformat(timespec='seconds')}",
+        f"Платформа: {platform.platform()}",
+        f"Python: {sys.version.split()[0]}",
+        f"Сборка PyInstaller: {'да' if getattr(sys, 'frozen', False) else 'нет'}",
+        "",
+        f"Папка программы: {app_dir()}",
+        f"Данные WebEngine: {get_data_dir()}",
+        f"Файл лога: {log_path}",
+        "",
+        "--- Настройки прокси ---",
+        f"Режим по умолчанию: {config.MODE}",
+        f"Прокси по умолчанию: {config.PROXY_HOST}:{config.PROXY_PORT}",
+        f"Порт задан через CLASH_PROXY_PORT: "
+        f"{'да' if getattr(config, 'PROXY_PORT_FROM_ENV', False) else 'нет'}",
+        f"Порты-кандидаты: {candidates}",
+        "",
+        "--- Последний маршрут проверки ---",
+        _json_block(last_target),
+        "",
+        "--- Последний автоподбор порта ---",
+        _json_block(last_detection),
+        "",
+        "--- Итог последней проверки ---",
+        _json_block(last_summary),
+        "",
+        f"Последняя ошибка: {last_error or '—'}",
+        "",
+        f"--- Последние строки лога ({log_path.name}) ---",
+        _tail_text(log_path) or "(лог пуст или ещё не создан)",
+    ]
+    return "\n".join(lines)
 
 
 def _icon_candidates() -> List[Path]:
@@ -615,18 +872,38 @@ def _set_windows_app_id() -> None:
 
 
 def main():
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    )
+    log_path = setup_logging()
+
     os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--no-sandbox")
     data_dir = Path(os.environ.get("QTWEBENGINE_DATA_PATH") or get_data_dir())
     data_dir.mkdir(parents=True, exist_ok=True)
     os.environ["QTWEBENGINE_DATA_PATH"] = str(data_dir)
 
+    logger.info("=" * 64)
+    logger.info("LOCK.IN %s — запуск", APP_VERSION)
+    logger.info(
+        "Сборка PyInstaller: %s; Python: %s",
+        "да" if getattr(sys, "frozen", False) else "нет",
+        sys.version.split()[0],
+    )
+    logger.info("Папка программы: %s", app_dir())
+    logger.info("Данные WebEngine: %s", data_dir)
+    logger.info("Файл лога: %s", log_path or "только консоль (файл недоступен)")
+    logger.info(
+        "Прокси по умолчанию: %s:%s; кандидаты: %s",
+        config.PROXY_HOST,
+        config.PROXY_PORT,
+        ", ".join(str(port) for port in config.PROXY_PORT_CANDIDATES),
+    )
+    if getattr(config, "PROXY_PORT_FROM_ENV", False):
+        logger.info("Порт прокси переопределён через CLASH_PROXY_PORT")
+    if log_path is None:
+        logger.warning("Файл лога недоступен — сообщения только в консоль")
+
     html_path = resource_path(os.path.join("web", "index.html"))
     if not os.path.exists(html_path):
         print(f"[ERROR] Frontend file not found at: {html_path}", file=sys.stderr)
+        logger.error("Не найден frontend: %s", html_path)
         sys.exit(1)
 
     icon_path = find_app_icon()
@@ -653,6 +930,7 @@ def main():
     )
 
     api._window_ref = window
+    logger.info("Открываю окно pywebview (Qt)...")
     # icon= поддерживается Qt-бэкендом pywebview: иконка ставится до показа
     # окна, поэтому видна и в заголовке, и на панели задач.
     try:
@@ -665,6 +943,7 @@ def main():
     finally:
         # При закрытии окна не оставляем сокеты активной проверки.
         api.shutdown()
+        logger.info("Окно закрыто, приложение завершает работу")
 
 
 if __name__ == "__main__":

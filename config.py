@@ -1,6 +1,17 @@
 import os
 
 
+# Версия приложения видна в отчёте диагностики и в логе.
+_APP_VERSION = "1.1.0"
+
+# Happ по умолчанию слушает 10809; поэтому этот порт — основной.
+_DEFAULT_PROXY_PORT = 10809
+
+# Порядок важен: первый открытый порт становится активным. Сначала самые
+# популярные у Happ / INCY / Mihomo / Clash варианты.
+_DEFAULT_PROXY_PORT_CANDIDATES = (10809, 10808, 7897, 2080, 20808, 7890, 1080)
+
+
 def _env_int(name: str, default: int, minimum: int = 1) -> int:
     """Читает целое из окружения, не падая на битом значении."""
     raw = os.getenv(name)
@@ -25,10 +36,45 @@ def _env_float(name: str, default: float, minimum: float = 0.0) -> float:
     return max(minimum, value)
 
 
+def _env_present(name: str) -> bool:
+    """True, если переменная окружения задана непустым значением."""
+    raw = os.getenv(name)
+    return raw is not None and bool(raw.strip())
+
+
+def _env_ports(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
+    """Список портов из окружения: 10809,10808 или 10809 10808."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return tuple(default)
+
+    ports: list[int] = []
+    seen: set[int] = set()
+    for chunk in raw.replace(";", ",").replace(" ", ",").split(","):
+        try:
+            port = int(chunk.strip())
+        except ValueError:
+            continue
+        if 1 <= port <= 65535 and port not in seen:
+            seen.add(port)
+            ports.append(port)
+    return tuple(ports) or tuple(default)
+
+
 class Config:
+    APP_VERSION = _APP_VERSION
+    DEFAULT_PROXY_PORT = _DEFAULT_PROXY_PORT
+    PROXY_PORT_CANDIDATES = _DEFAULT_PROXY_PORT_CANDIDATES
+
     MODE = os.getenv("TEST_MODE", "proxy")
     PROXY_HOST = os.getenv("CLASH_PROXY_HOST", "127.0.0.1")
-    PROXY_PORT = _env_int("CLASH_PROXY_PORT", 7897, minimum=1)
+    # Порт можно переопределить через CLASH_PROXY_PORT; по умолчанию 10809.
+    PROXY_PORT = _env_int("CLASH_PROXY_PORT", _DEFAULT_PROXY_PORT, minimum=1)
+    PROXY_PORT_FROM_ENV = _env_present("CLASH_PROXY_PORT")
+    # Кандидаты можно расширить через CLASH_PROXY_PORT_CANDIDATES.
+    PROXY_PORT_CANDIDATES = _env_ports(
+        "CLASH_PROXY_PORT_CANDIDATES", _DEFAULT_PROXY_PORT_CANDIDATES
+    )
 
     @property
     def PROXY_URL(self) -> str:
@@ -91,6 +137,13 @@ class Config:
             "expected_statuses": [200, 301, 302, 404],
         },
     ]
+
+
+# Дублируем ключевые константы на уровне модуля: так их можно импортировать
+# и через `from config import APP_VERSION`, и через `config.APP_VERSION`.
+APP_VERSION = _APP_VERSION
+DEFAULT_PROXY_PORT = _DEFAULT_PROXY_PORT
+DEFAULT_PROXY_PORT_CANDIDATES = _DEFAULT_PROXY_PORT_CANDIDATES
 
 
 config = Config()

@@ -121,6 +121,8 @@ class Checker:
                 session.close()
             except Exception:
                 logger.debug("Не удалось закрыть HTTP-сессию", exc_info=True)
+        if sessions:
+            logger.debug("Проверка закрыта, принудительно закрыто сессий: %s", len(sessions))
 
     @property
     def closed(self) -> bool:
@@ -154,7 +156,7 @@ class Checker:
         return (connect_t, read_t)
 
     def _proxy_label(self) -> str:
-        """Короткая подпись прокси для сообщений: 127.0.0.1:7897."""
+        """Короткая подпись прокси для сообщений: 127.0.0.1:10809."""
         raw = (self.proxy_url or "").strip()
         if not raw:
             return f"{config.PROXY_HOST}:{config.PROXY_PORT}"
@@ -163,6 +165,12 @@ class Checker:
         host = parsed.hostname or config.PROXY_HOST
         port = parsed.port or config.PROXY_PORT
         return f"{host}:{port}"
+
+    def _route_label(self) -> str:
+        """Понятная подпись маршрута для лога: «прокси 127.0.0.1:10809»."""
+        if self.mode in ("proxy", "all") and self.proxy_url:
+            return f"прокси {self._proxy_label()}"
+        return "Direct"
 
     def _retry_attempts(self) -> int:
         try:
@@ -222,6 +230,14 @@ class Checker:
 
         for attempt in range(1, attempts + 1):
             session = self._new_session()
+            logger.debug(
+                "Запрос %s %s через %s (попытка %s/%s)",
+                method,
+                url,
+                self._route_label(),
+                attempt,
+                attempts,
+            )
             try:
                 response = session.request(method=method, url=url, **kwargs)
                 # Тело читаем, пока сессия ещё жива. После close() содержимое
@@ -526,14 +542,27 @@ class Checker:
         и коротким пояснением, без исключений наружу.
         """
         try:
-            return self._run_dns_check()
+            result = self._run_dns_check()
         except Exception as e:
             using_proxy = self._get_proxies() is not None
+            logger.warning(
+                "DNS-проверка через %s завершилась ошибкой: %s",
+                self._route_label(),
+                self._raw_error(e),
+            )
             return self._dns_error_result(
                 using_proxy,
                 "Не удалось выполнить DNS-проверку — подробности в логе",
                 raw_error=self._raw_error(e),
             )
+
+        logger.info(
+            "DNS-проверка через %s: %s, резолвер %s",
+            self._route_label(),
+            result.get("status") or "—",
+            result.get("resolver") or "—",
+        )
+        return result
 
     def _run_dns_check(self) -> Dict[str, Any]:
         proxies = self._get_proxies()
@@ -624,6 +653,12 @@ class Checker:
 
             if response.status_code == 200:
                 data = response.json()
+                logger.debug(
+                    "IP получен через %s: %s (%s мс)",
+                    self._route_label(),
+                    data.get("ip", "N/A"),
+                    latency,
+                )
                 return {
                     "success": True,
                     "ip": data.get("ip", "N/A"),
@@ -698,6 +733,13 @@ class Checker:
                 explanation = f"Необычный HTTP статус: {status_code}"
                 is_unlocked = False
 
+            logger.debug(
+                "Сервис %s: HTTP %s через %s (%s мс)",
+                service_cfg["id"],
+                status_code,
+                self._route_label(),
+                latency,
+            )
             return {
                 "id": service_cfg["id"],
                 "name": service_cfg["name"],
@@ -709,7 +751,6 @@ class Checker:
                 "error": None,
                 "raw_error": None,
             }
-
         except requests.RequestException as e:
             latency = round((time.time() - start_time) * 1000)
             message = self._friendly_connection_error(e)

@@ -276,6 +276,9 @@ class ApiRunCheckTests(unittest.TestCase):
 
         self.assertEqual(first["run_id"], "token-1")
         self.assertEqual(second["run_id"], "token-2")
+        self.assertEqual(first["target"]["port"], 7897)
+        self.assertEqual(first["target"]["mode"], "direct")
+        self.assertFalse(first["target"]["auto"])
         self.assertTrue(first["ip_info"]["success"], first)
         self.assertTrue(second["ip_info"]["success"], second)
         self.assertNotEqual(first["ip_info"]["ip"], second["ip_info"]["ip"])

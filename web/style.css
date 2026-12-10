@@ -188,7 +188,7 @@ body {
 /* Controls Panel */
 .controls-panel {
     display: grid;
-    grid-template-columns: 140px 180px 1fr auto;
+    grid-template-columns: 190px 150px 1fr auto;
     gap: 16px;
     padding: 16px 20px;
     background-color: var(--bg-secondary);
@@ -228,6 +228,43 @@ body {
 .input-wrapper input:focus {
     border-color: var(--accent-sky);
     box-shadow: 0 0 0 2px var(--border-focus);
+}
+
+/* Поле порта + кнопка автоподбора */
+.input-with-button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.input-with-button input {
+    flex: 1;
+    min-width: 0;
+}
+
+.detect-btn {
+    flex-shrink: 0;
+    height: 36px;
+    padding: 0 10px;
+    background-color: var(--bg-tertiary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.detect-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--border-hover);
+}
+
+.detect-btn:disabled {
+    opacity: 0.6;
+    cursor: wait;
 }
 
 /* Mode Switch */
@@ -772,4 +809,162 @@ body {
 @keyframes indeterminate {
     0% { transform: translateX(-100%); }
     100% { transform: translateX(300%); }
+}
+
+/* Строка активного маршрута: видно, куда именно уходят запросы */
+.target-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 16px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-lg);
+    font-size: 12px;
+    min-width: 0;
+}
+
+.target-label {
+    flex-shrink: 0;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--text-muted);
+}
+
+.target-value {
+    color: var(--accent-sky);
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.target-note {
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
+
+.target-note.is-warning {
+    color: var(--accent-amber);
+}
+
+.target-bar .ghost-btn {
+    margin-left: auto;
+}
+
+.ghost-btn {
+    background-color: var(--bg-tertiary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 12px;
+    cursor: pointer;
+    transition: color var(--transition-fast), border-color var(--transition-fast);
+}
+
+.ghost-btn:hover {
+    color: var(--text-primary);
+    border-color: var(--border-hover);
+}
+
+.ghost-btn:disabled {
+    opacity: 0.65;
+    cursor: wait;
+}
+
+/* Модальное окно диагностики */
+.modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 1000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 24px;
+    background: rgba(2, 6, 15, 0.74);
+}
+
+.modal-backdrop[hidden] {
+    display: none;
+}
+
+.modal {
+    width: min(900px, 96vw);
+    max-height: 86vh;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px;
+    background-color: var(--bg-secondary);
+    border: 1px solid var(--border-hover);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 24px 70px rgba(0, 0, 0, 0.5);
+}
+
+.modal-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.modal-title {
+    font-size: 16px;
+    font-weight: 600;
+}
+
+.modal-description {
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+}
+
+.diag-text {
+    width: 100%;
+    min-height: 320px;
+    flex: 1;
+    resize: vertical;
+    padding: 12px;
+    background-color: var(--bg-tertiary);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    color: var(--text-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.45;
+    outline: none;
+    white-space: pre;
+}
+
+.diag-text:focus {
+    border-color: var(--accent-sky);
+}
+
+.modal-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.primary-btn.modal-done {
+    height: 36px;
+    padding: 7px 18px;
+}
+
+.modal-note {
+    min-height: 16px;
+    font-size: 12px;
+    color: var(--accent-emerald);
+}
+
+.modal-note.is-error {
+    color: var(--accent-rose);
 }
