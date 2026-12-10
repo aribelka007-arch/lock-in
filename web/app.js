@@ -88,7 +88,7 @@ onReady(() => {
         return {
             get_app_info: async () => ({
                 app_name: 'LOCK.IN',
-                version: '1.1.0',
+                version: '1.2',
                 default_port: DEFAULT_PORT,
                 proxy_host: '127.0.0.1',
                 proxy_port: DEFAULT_PORT,
@@ -112,7 +112,7 @@ onReady(() => {
                 probes: []
             }),
             get_diagnostics_report: async () => (
-                'LOCK.IN 1.1.0 — отчёт диагностики (Browser mode)\n\n' +
+                'LOCK.IN 1.2 — отчёт диагностики (Browser mode)\n\n' +
                 'Отчёт доступен в приложении: там же есть файл лога в LocalAppData.'
             ),
             open_log_folder: async () => false,

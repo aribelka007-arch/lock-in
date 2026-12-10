@@ -43,12 +43,16 @@
     padding: 0;
 }
 
-html {
+html,
+body {
     height: 100%;
 }
 
 body {
-    min-height: 100vh;
+    /* Страница не прокручивается: весь интерфейс живёт в высоте окна,
+       а прокрутка остаётся только у списка сервисов. */
+    min-height: 0;
+    overflow: hidden;
     background-color: var(--bg);
     background-image:
         radial-gradient(circle at 50% -10%, rgba(255, 255, 255, 0.055), transparent 42%),
@@ -59,7 +63,6 @@ body {
     font-family: var(--font-mono);
     font-size: 13px;
     line-height: 1.45;
-    overflow-x: hidden;
     -webkit-font-smoothing: antialiased;
     font-variant-ligatures: none;
 }
@@ -111,28 +114,30 @@ input[type="number"] {
 /* ------------------------------------------------------------------ */
 
 .app-container {
+    /* Без внешней рамки и полей: терминал занимает всё окно. */
     position: relative;
     z-index: 1;
-    width: 100%;
-    max-width: 1240px;
-    min-height: 100vh;
-    margin: 0 auto;
-    padding: 22px 24px;
     display: flex;
     flex-direction: column;
+    width: 100%;
+    max-width: none;
+    height: 100%;
+    min-height: 0;
+    margin: 0;
+    padding: 0;
 }
 
 .terminal-shell {
+    /* Рамку рисует только само окно ОС — второй рамки внутри нет. */
     display: flex;
     flex: 1;
     flex-direction: column;
     min-width: 0;
+    min-height: 0;
     background: var(--bg-panel);
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius);
-    box-shadow:
-        0 30px 90px rgba(0, 0, 0, 0.55),
-        inset 0 1px 0 rgba(255, 255, 255, 0.035);
+    border: none;
+    border-radius: 0;
+    box-shadow: none;
     overflow: hidden;
 }
 
@@ -245,9 +250,11 @@ input[type="number"] {
     display: flex;
     flex: 1;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
     min-width: 0;
-    padding: 16px 18px 16px;
+    min-height: 0;
+    padding: 12px 14px;
+    overflow: hidden;
 }
 
 /* ------------------------------------------------------------------ */
@@ -258,6 +265,7 @@ input[type="number"] {
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
+    flex: 0 0 auto;
     gap: 20px;
     padding-bottom: 12px;
     border-bottom: 1px solid var(--border);
@@ -472,8 +480,9 @@ input[type="number"] {
 
 .controls-panel {
     display: grid;
-    grid-template-columns: minmax(170px, 0.9fr) minmax(140px, 0.7fr) minmax(320px, 1.5fr) auto;
+    grid-template-columns: minmax(160px, 0.9fr) minmax(130px, 0.7fr) minmax(300px, 1.5fr) auto;
     align-items: end;
+    flex: 0 0 auto;
     gap: 12px 14px;
     padding: 11px 14px 13px;
     background:
@@ -752,6 +761,7 @@ input[type="number"] {
 .target-bar {
     display: flex;
     align-items: center;
+    flex: 0 0 auto;
     flex-wrap: wrap;
     gap: 9px;
     min-height: 38px;
@@ -841,6 +851,7 @@ input[type="number"] {
 .info-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) minmax(280px, 340px);
+    flex: 0 0 auto;
     gap: 12px;
     align-items: stretch;
     min-width: 0;
@@ -1063,15 +1074,18 @@ input[type="number"] {
 
 .services-section {
     display: flex;
-    flex: 1;
+    flex: 1 1 auto;
     flex-direction: column;
     gap: 10px;
     min-width: 0;
-    min-height: 190px;
+    /* Секция — единственная гибкая область: она сжимается под высоту окна,
+       а прокрутка появляется внутри .table-container. */
+    min-height: 0;
     padding: 11px 13px 12px;
     background: var(--bg-panel);
     border: 1px solid var(--border);
     border-radius: var(--radius);
+    overflow: hidden;
 }
 
 .section-header {
@@ -1149,10 +1163,11 @@ input[type="number"] {
 }
 
 .table-container {
-    flex: 1;
+    flex: 1 1 auto;
     min-width: 0;
-    min-height: 100px;
+    min-height: 0;
     overflow: auto;
+    overscroll-behavior: contain;
     background: var(--bg-inset);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -1342,6 +1357,7 @@ input[type="number"] {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    flex: 0 0 auto;
     gap: 16px;
     min-width: 0;
     padding: 8px 12px 9px;
@@ -1611,36 +1627,23 @@ input[type="number"] {
 /* ------------------------------------------------------------------ */
 
 @media (max-width: 1080px) {
-    .info-row {
-        grid-template-columns: minmax(0, 1fr) minmax(250px, 300px);
-    }
-
-    .ip-chips-grid {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 9px 14px;
-    }
-
     .target-bar {
         gap: 7px 9px;
     }
 
+    /* Маршрут остаётся одной строкой: при нехватке места подсказка
+       обрезается, чтобы не отнимать высоту у списка сервисов. */
     .target-note {
-        order: 3;
-        flex: 1 0 100%;
-    }
-
-    .target-bar .ghost-btn {
-        order: 2;
-    }
-}
-
-@media (max-width: 860px) {
-    .info-row {
-        grid-template-columns: minmax(0, 1fr);
+        flex: 1 1 0;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        overflow-wrap: normal;
     }
 }
 
-@media (max-width: 1000px) {
+@media (max-width: 890px) {
     .controls-panel {
         grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
     }
@@ -1662,9 +1665,20 @@ input[type="number"] {
     }
 }
 
+@media (max-width: 860px) {
+    .info-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .ip-chips-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 9px 14px;
+    }
+}
+
 @media (max-width: 760px) {
     .app-container {
-        padding: 12px;
+        padding: 0;
     }
 
     .terminal-screen {
@@ -1762,40 +1776,116 @@ input[type="number"] {
 
 @media (max-height: 720px) and (min-width: 761px) {
     .app-container {
-        padding: 10px 14px;
+        padding: 0;
     }
 
     .terminal-screen {
-        padding: 12px 14px;
-        gap: 10px;
+        padding: 10px 12px;
+        gap: 8px;
     }
 
     .app-header {
-        padding-bottom: 9px;
+        padding-bottom: 8px;
     }
 
     .brand-logo {
-        height: 44px;
+        height: 40px;
     }
 
     .brand-command {
         display: none;
     }
 
+    .app-subtitle {
+        display: none;
+    }
+
+    /* Плашка ошибки в компактном окне — одна строка; полный текст
+       остаётся в подсказке (title) и в логе. */
+    .alert-banner {
+        align-items: center;
+        padding: 6px 10px;
+    }
+
+    .alert-icon {
+        width: 13px;
+        height: 13px;
+        margin-top: 0;
+    }
+
+    .alert-body {
+        flex-direction: row;
+        align-items: baseline;
+        gap: 8px;
+    }
+
+    .alert-title {
+        flex-shrink: 0;
+    }
+
+    .alert-message {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        overflow-wrap: normal;
+    }
+
+    .alert-close {
+        width: 19px;
+        height: 19px;
+    }
+
     .controls-panel {
-        padding: 9px 12px 11px;
-        gap: 10px 12px;
+        padding: 8px 12px 9px;
+        gap: 8px 12px;
+    }
+
+    .input-wrapper input,
+    .detect-btn,
+    .mode-switch {
+        height: 32px;
+    }
+
+    .primary-btn {
+        height: 34px;
     }
 
     .ip-info-card,
     .dns-card,
     .services-section {
-        padding: 9px 11px 10px;
-        gap: 8px;
+        padding: 8px 10px 9px;
+        gap: 6px;
+    }
+
+    .card-head {
+        padding-bottom: 5px;
+    }
+
+    .ip-chips-grid {
+        gap: 6px;
+    }
+
+    .chip-value {
+        font-size: 12px;
+    }
+
+    .dns-row {
+        padding: 2px 0;
+    }
+
+    .dns-detail {
+        padding-top: 5px;
+        font-size: 10.5px;
+        line-height: 1.35;
+    }
+
+    .app-status-bar {
+        padding: 6px 12px 7px;
     }
 
     .services-section {
-        min-height: 170px;
+        min-height: 0;
     }
 }
 
