@@ -39,7 +39,9 @@ onReady(() => {
         btnAll: document.getElementById('btn-all'),
         runBtn: document.getElementById('run-btn'),
         refreshIpBtn: document.getElementById('refresh-ip-btn'),
+        backendStatus: document.getElementById('backend-status'),
         backendStatusText: document.getElementById('backend-status-text'),
+        appVersion: document.getElementById('app-version'),
 
         proxyTarget: document.getElementById('proxy-target'),
         proxyTargetNote: document.getElementById('proxy-target-note'),
@@ -157,6 +159,10 @@ onReady(() => {
             if (elements.backendStatusText) {
                 elements.backendStatusText.textContent = 'Pywebview Connected';
             }
+            if (elements.backendStatus) {
+                elements.backendStatus.classList.remove('is-mock');
+                elements.backendStatus.classList.add('is-connected');
+            }
             return true;
         }
         if (!api) {
@@ -164,6 +170,10 @@ onReady(() => {
         }
         if (elements.backendStatusText) {
             elements.backendStatusText.textContent = 'Browser Mode (Mock)';
+        }
+        if (elements.backendStatus) {
+            elements.backendStatus.classList.remove('is-connected');
+            elements.backendStatus.classList.add('is-mock');
         }
         return false;
     }
@@ -367,6 +377,9 @@ onReady(() => {
             console.warn('Не удалось получить настройки приложения:', err);
         }
         state.appInfo = info || {};
+        if (elements.appVersion && state.appInfo.version) {
+            elements.appVersion.textContent = `v${state.appInfo.version}`;
+        }
         const defaultPort = parsePort(state.appInfo.default_port, DEFAULT_PORT);
         const savedPort = readStoredPort();
 
@@ -479,7 +492,10 @@ onReady(() => {
     }
 
     function setStatus(text, type = 'active') {
-        if (elements.statusText) elements.statusText.textContent = text;
+        if (elements.statusText) {
+            elements.statusText.textContent = text;
+            elements.statusText.title = text;
+        }
         if (elements.statusDot) elements.statusDot.className = `status-indicator ${type}`;
         if (elements.statusTimestamp) elements.statusTimestamp.textContent = new Date().toLocaleTimeString();
     }

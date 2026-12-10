@@ -926,7 +926,7 @@ def main():
         width=1150,
         height=820,
         min_size=(900, 650),
-        background_color="#0a0d14",
+        background_color="#06080b",
     )
 
     api._window_ref = window

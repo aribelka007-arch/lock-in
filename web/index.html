@@ -3,211 +3,246 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <meta name="theme-color" content="#06080b">
     <title>LOCK.IN</title>
     <link rel="stylesheet" href="style.css">
 </head>
 <body>
     <div class="app-container">
-        <header class="app-header">
-            <div class="header-left">
-                <div class="app-brand">
-                    <img src="name_interface.png" alt="LOCK.IN" class="brand-logo">
-                    <span class="app-subtitle">IP &amp; Services Inspector — Mihomo / Clash &amp; Proxy Diagnostics</span>
+        <div class="terminal-shell">
+            <div class="terminal-chrome">
+                <div class="chrome-lights" aria-hidden="true">
+                    <span></span><span></span><span></span>
                 </div>
-            </div>
-            <div class="header-right">
+                <div class="chrome-title">
+                    <span class="chrome-user">lock.in</span>
+                    <span class="chrome-sep">::</span>
+                    <span class="chrome-file">ip_inspector</span>
+                </div>
                 <div class="status-badge" id="backend-status">
                     <span class="pulse-dot"></span>
                     <span id="backend-status-text">Initializing...</span>
                 </div>
             </div>
-        </header>
 
-        <div class="alert-banner alert-error" id="check-alert" role="alert" hidden>
-            <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
-            <div class="alert-body">
-                <div class="alert-title" id="check-alert-title">Ошибка проверки</div>
-                <div class="alert-message" id="check-alert-message"></div>
-            </div>
-            <button class="alert-close" id="check-alert-close" type="button" aria-label="Скрыть сообщение" title="Скрыть">&times;</button>
-        </div>
-
-        <section class="controls-panel">
-            <div class="control-group">
-                <label for="proxy-port">
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></svg>
-                    Порт прокси:
-                </label>
-                <div class="input-wrapper input-with-button">
-                    <input type="number" id="proxy-port" value="10809" placeholder="10809" min="1" max="65535" inputmode="numeric">
-                    <button type="button" class="detect-btn" id="detect-port-btn" title="Найти открытый локальный порт прокси">Авто</button>
-                </div>
-            </div>
-
-            <div class="control-group">
-                <label for="group-select">
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-                    Группа нод:
-                </label>
-                <div class="input-wrapper">
-                    <input type="text" id="group-select" value="PROXY" placeholder="PROXY">
-                </div>
-            </div>
-
-            <div class="control-group">
-                <label>
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>
-                    Режим проверки:
-                </label>
-                <div class="mode-switch">
-                    <button type="button" class="mode-btn active" data-mode="direct" id="btn-direct">
-                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                        Direct
-                    </button>
-                    <button type="button" class="mode-btn" data-mode="proxy" id="btn-proxy">
-                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
-                        Proxy
-                    </button>
-                    <button type="button" class="mode-btn" data-mode="all" id="btn-all">
-                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>
-                        All Nodes
-                    </button>
-                </div>
-            </div>
-
-            <div class="control-action">
-                <button id="run-btn" class="primary-btn">
-                    <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-                    Запустить проверку
-                </button>
-            </div>
-        </section>
-
-        <div class="target-bar">
-            <span class="target-label">Активный прокси:</span>
-            <span class="target-value mono" id="proxy-target">127.0.0.1:10809</span>
-            <span class="target-note" id="proxy-target-note">порт по умолчанию</span>
-            <button type="button" class="ghost-btn" id="diagnostics-btn" title="Скачать/скопировать отчёт и открыть папку логов">Диагностика и логи</button>
-        </div>
-
-        <div class="info-row">
-            <section class="ip-info-card" id="ip-info-section">
-                <div class="ip-card-header">
-                    <div class="ip-card-title">
-                        <svg class="icon-sm text-sky" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
-                        <span>IP Информация и геолокация</span>
+            <div class="terminal-screen">
+                <header class="app-header">
+                    <div class="header-left">
+                        <div class="app-brand">
+                            <img src="name_interface.png" alt="LOCK.IN" class="brand-logo" draggable="false">
+                            <div class="brand-copy">
+                                <div class="brand-eyebrow">// IP &amp; SERVICES INSPECTOR</div>
+                                <div class="app-subtitle">Mihomo / Clash &middot; проверка IP, DNS и доступности сервисов</div>
+                                <div class="brand-command" aria-hidden="true">
+                                    <span class="brand-prompt">$</span>
+                                    <span>lock.in --inspect</span>
+                                    <span class="cmd-caret"></span>
+                                </div>
+                            </div>
+                        </div>
                     </div>
-                    <div class="ip-card-actions">
-                        <button class="icon-btn" id="refresh-ip-btn" title="Обновить IP">
-                            <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                    <div class="header-right">
+                        <span class="version-badge" id="app-version">v&mdash;</span>
+                        <div class="legend" aria-hidden="true">
+                            <span class="legend-item"><i class="legend-dot is-ok"></i>OK</span>
+                            <span class="legend-item"><i class="legend-dot is-warn"></i>WARN</span>
+                            <span class="legend-item"><i class="legend-dot is-err"></i>FAIL</span>
+                        </div>
+                    </div>
+                </header>
+
+                <div class="alert-banner alert-error" id="check-alert" role="alert" hidden>
+                    <svg class="alert-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+                    <div class="alert-body">
+                        <div class="alert-title" id="check-alert-title">Ошибка проверки</div>
+                        <div class="alert-message" id="check-alert-message"></div>
+                    </div>
+                    <button class="alert-close" id="check-alert-close" type="button" aria-label="Скрыть сообщение" title="Скрыть">&times;</button>
+                </div>
+
+                <section class="controls-panel">
+                    <div class="panel-head">
+                        <span class="panel-title"><span class="panel-glyph">::</span> CONFIG</span>
+                        <span class="panel-meta">localhost &middot; http proxy &middot; mihomo</span>
+                    </div>
+
+                    <div class="control-group">
+                        <label for="proxy-port" class="field-label">
+                            <span class="field-key">PORT</span>
+                            <span class="field-name">Порт прокси</span>
+                        </label>
+                        <div class="input-wrapper input-with-button">
+                            <input type="number" id="proxy-port" value="10809" placeholder="10809" min="1" max="65535" inputmode="numeric">
+                            <button type="button" class="detect-btn" id="detect-port-btn" title="Найти открытый локальный порт прокси">Авто</button>
+                        </div>
+                    </div>
+
+                    <div class="control-group">
+                        <label for="group-select" class="field-label">
+                            <span class="field-key">GROUP</span>
+                            <span class="field-name">Группа нод</span>
+                        </label>
+                        <div class="input-wrapper">
+                            <input type="text" id="group-select" value="PROXY" placeholder="PROXY" spellcheck="false" autocomplete="off">
+                        </div>
+                    </div>
+
+                    <div class="control-group control-group--mode">
+                        <span class="field-label" id="mode-label">
+                            <span class="field-key">MODE</span>
+                            <span class="field-name">Режим проверки</span>
+                        </span>
+                        <div class="mode-switch" role="group" aria-labelledby="mode-label">
+                            <button type="button" class="mode-btn active" data-mode="direct" id="btn-direct">Direct</button>
+                            <button type="button" class="mode-btn" data-mode="proxy" id="btn-proxy">Proxy</button>
+                            <button type="button" class="mode-btn" data-mode="all" id="btn-all">All Nodes</button>
+                        </div>
+                    </div>
+
+                    <div class="control-action">
+                        <button id="run-btn" class="primary-btn">
+                            <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+                            <span>Запустить проверку</span>
                         </button>
                     </div>
+                </section>
+
+                <div class="target-bar">
+                    <span class="target-prompt" aria-hidden="true">&gt;</span>
+                    <span class="target-label">ROUTE</span>
+                    <span class="target-value mono" id="proxy-target">127.0.0.1:10809</span>
+                    <span class="target-note" id="proxy-target-note">порт по умолчанию</span>
+                    <button type="button" class="ghost-btn" id="diagnostics-btn" title="Скачать/скопировать отчёт и открыть папку логов">Диагностика и логи</button>
                 </div>
 
-                <div class="ip-chips-grid">
-                    <div class="ip-chip" id="chip-ip">
-                        <div class="chip-label">IP-адрес</div>
-                        <div class="chip-value mono" id="val-ip">—</div>
-                    </div>
-                    <div class="ip-chip" id="chip-loc">
-                        <div class="chip-label">Локация</div>
-                        <div class="chip-value" id="val-loc">—</div>
-                    </div>
-                    <div class="ip-chip chip-wide" id="chip-org">
-                        <div class="chip-label">Провайдер / ASN</div>
-                        <div class="chip-value" id="val-org">—</div>
-                    </div>
-                    <div class="ip-chip" id="chip-lat">
-                        <div class="chip-label">Задержка IP</div>
-                        <div class="chip-value mono" id="val-lat">—</div>
-                    </div>
-                </div>
-            </section>
+                <div class="info-row">
+                    <section class="ip-info-card" id="ip-info-section">
+                        <div class="card-head">
+                            <div class="card-title">
+                                <span class="card-tag">[ IP / GEO ]</span>
+                                <span class="card-subtitle">IP-информация и геолокация</span>
+                            </div>
+                            <button class="icon-btn" id="refresh-ip-btn" type="button" title="Обновить IP" aria-label="Обновить IP">
+                                <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+                            </button>
+                        </div>
 
-            <section class="dns-card" id="dns-card">
-                <div class="dns-card-header">
-                    <div class="ip-card-title">
-                        <svg class="icon-sm text-indigo" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
-                        <span>Статус DNS</span>
-                    </div>
-                    <span class="badge badge-neutral" id="dns-badge">Не проверено</span>
+                        <div class="ip-chips-grid">
+                            <div class="ip-chip" id="chip-ip">
+                                <div class="chip-label">IP-адрес</div>
+                                <div class="chip-value mono" id="val-ip">—</div>
+                            </div>
+                            <div class="ip-chip" id="chip-loc">
+                                <div class="chip-label">Локация</div>
+                                <div class="chip-value" id="val-loc">—</div>
+                            </div>
+                            <div class="ip-chip chip-wide" id="chip-org">
+                                <div class="chip-label">Провайдер / ASN</div>
+                                <div class="chip-value" id="val-org">—</div>
+                            </div>
+                            <div class="ip-chip" id="chip-lat">
+                                <div class="chip-label">Задержка IP</div>
+                                <div class="chip-value mono" id="val-lat">—</div>
+                            </div>
+                        </div>
+
+                        <div class="card-foot">src: ipinfo.io/json</div>
+                    </section>
+
+                    <section class="dns-card" id="dns-card">
+                        <div class="card-head dns-card-header">
+                            <div class="card-title">
+                                <span class="card-tag">[ DNS ]</span>
+                                <span class="card-subtitle">Статус DNS</span>
+                            </div>
+                            <span class="badge badge-neutral" id="dns-badge">Не проверено</span>
+                        </div>
+
+                        <div class="dns-rows">
+                            <div class="dns-row">
+                                <span class="dns-row-label">Режим</span>
+                                <span class="dns-row-value" id="dns-mode">—</span>
+                            </div>
+                            <div class="dns-row">
+                                <span class="dns-row-label">Резолвер</span>
+                                <span class="dns-row-value mono" id="dns-resolver">—</span>
+                            </div>
+                            <div class="dns-row">
+                                <span class="dns-row-label">Задержка</span>
+                                <span class="dns-row-value mono" id="dns-latency">—</span>
+                            </div>
+                        </div>
+
+                        <div class="dns-detail" id="dns-detail">DNS ещё не проверялся</div>
+                    </section>
                 </div>
 
-                <div class="dns-rows">
-                    <div class="dns-row">
-                        <span class="dns-row-label">Режим</span>
-                        <span class="dns-row-value" id="dns-mode">—</span>
+                <section class="services-section">
+                    <div class="section-header">
+                        <div class="section-title">
+                            <span class="card-tag">[ SERVICES ]</span>
+                            <span class="card-subtitle">Доступность сервисов</span>
+                            <span class="count-badge" id="services-count">0 / 0</span>
+                        </div>
+                        <div class="section-filters">
+                            <div class="search-box">
+                                <span class="search-prompt" aria-hidden="true">/</span>
+                                <input type="text" id="service-search" placeholder="Поиск сервиса..." aria-label="Поиск сервиса" spellcheck="false" autocomplete="off">
+                            </div>
+                        </div>
                     </div>
-                    <div class="dns-row">
-                        <span class="dns-row-label">Резолвер</span>
-                        <span class="dns-row-value mono" id="dns-resolver">—</span>
-                    </div>
-                    <div class="dns-row">
-                        <span class="dns-row-label">Задержка</span>
-                        <span class="dns-row-value mono" id="dns-latency">—</span>
-                    </div>
-                </div>
 
-                <div class="dns-detail" id="dns-detail">DNS ещё не проверялся</div>
-            </section>
+                    <div class="table-container">
+                        <table class="services-table" id="services-table">
+                            <thead>
+                                <tr>
+                                    <th style="width: 24%;">Сервис</th>
+                                    <th style="width: 22%;">Статус</th>
+                                    <th style="width: 12%;">HTTP</th>
+                                    <th style="width: 14%;">Задержка</th>
+                                    <th style="width: 28%;">Подробности / ошибка</th>
+                                </tr>
+                            </thead>
+                            <tbody id="services-tbody">
+                                <tr>
+                                    <td colspan="5" class="table-empty">
+                                        <span class="table-empty-prompt">&gt;</span> Нажмите «Запустить проверку», чтобы протестировать IP и сервисы
+                                    </td>
+                                </tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+
+                <footer class="app-status-bar">
+                    <div class="status-left">
+                        <span class="status-indicator" id="status-dot"></span>
+                        <span class="status-key">STATUS</span>
+                        <span id="status-text">Готов к работе</span>
+                    </div>
+                    <div class="status-right">
+                        <span class="status-key">LAST RUN</span>
+                        <span id="status-timestamp">Ожидание запуска...</span>
+                    </div>
+                    <div class="progress-bar-container" id="progress-container">
+                        <div class="progress-bar-fill" id="progress-fill"></div>
+                    </div>
+                </footer>
+            </div>
         </div>
-
-        <section class="services-section">
-            <div class="section-header">
-                <div class="section-title">
-                    <svg class="icon-sm text-emerald" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="20" height="8" rx="2" ry="2"/><rect x="2" y="14" width="20" height="8" rx="2" ry="2"/><line x1="6" y1="6" x2="6.01" y2="6"/><line x1="6" y1="18" x2="6.01" y2="18"/></svg>
-                    <span>Доступность сервисов</span>
-                    <span class="count-badge" id="services-count">0 / 0</span>
-                </div>
-                <div class="section-filters">
-                    <div class="search-box">
-                        <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-                        <input type="text" id="service-search" placeholder="Поиск сервиса...">
-                    </div>
-                </div>
-            </div>
-
-            <div class="table-container">
-                <table class="services-table" id="services-table">
-                    <thead>
-                        <tr>
-                            <th style="width: 24%;">Сервис</th>
-                            <th style="width: 20%;">Статус</th>
-                            <th style="width: 14%;">HTTP Код</th>
-                            <th style="width: 14%;">Задержка</th>
-                            <th style="width: 28%;">Подробности / Ошибка</th>
-                        </tr>
-                    </thead>
-                    <tbody id="services-tbody">
-                        <tr>
-                            <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">
-                                Нажмите «Запустить проверку», чтобы протестировать IP и сервисы
-                            </td>
-                        </tr>
-                    </tbody>
-                </table>
-            </div>
-        </section>
-
-        <footer class="app-status-bar">
-            <div class="status-left">
-                <span class="status-indicator" id="status-dot"></span>
-                <span id="status-text">Готов к работе</span>
-            </div>
-            <div class="status-right">
-                <span id="status-timestamp">Ожидание запуска...</span>
-            </div>
-            <div class="progress-bar-container" id="progress-container">
-                <div class="progress-bar-fill" id="progress-fill"></div>
-            </div>
-        </footer>
     </div>
 
     <div class="modal-backdrop" id="diag-modal" hidden>
         <div class="modal" role="dialog" aria-modal="true" aria-labelledby="diag-title">
-            <div class="modal-header">
-                <h2 class="modal-title" id="diag-title">Диагностика LOCK.IN</h2>
+            <div class="modal-chrome">
+                <span class="modal-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                <span class="modal-chrome-title">diagnostics.log</span>
                 <button type="button" class="alert-close" id="diag-close" aria-label="Закрыть диагностику" title="Закрыть">&times;</button>
+            </div>
+            <div class="modal-header">
+                <h2 class="modal-title" id="diag-title"><span class="modal-prompt">$</span> cat diagnostics.log</h2>
+                <span class="modal-kicker">LOCK.IN // DIAGNOSTICS</span>
             </div>
             <p class="modal-description">Отчёт содержит настройки, последний маршрут проверки, итог и хвост лога. При проблемах в TUN или с прокси скопируйте его разработчику.</p>
             <textarea class="diag-text" id="diag-text" readonly spellcheck="false">Собираю отчёт...</textarea>
