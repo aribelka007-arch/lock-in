@@ -12,8 +12,15 @@ onReady(() => {
         isRunning: false,
         services: [],
         filterQuery: '',
-        renderScheduled: false
+        renderScheduled: false,
+        // Токен текущего запуска: защищает от опоздавших событий прошлой проверки.
+        runToken: null
     };
+
+    // Если бэкенд не ответил за это время, снова включаем кнопку, чтобы
+    // пользователь мог повторить проверку без перезапуска приложения.
+    // Запас больше худшего случая из трёх попыток на IP, DNS и сервисы.
+    const CHECK_TIMEOUT_MS = 180000;
 
     const elements = {
         proxyPort: document.getElementById('proxy-port'),
@@ -150,6 +157,22 @@ onReady(() => {
             return;
         }
         showAlert(summary.level, summary.title, summary.detail || summary.message);
+    }
+
+    // События старого (уже перезапущенного или просроченного) запуска
+    // игнорируем, иначе они перетирают результаты свежей проверки.
+    function isStaleRun(detail) {
+        const runId = detail && detail.run_id;
+        return Boolean(runId) && runId !== state.runToken;
+    }
+
+    // Перед новым запуском убираем данные прошлой ноды: пока идёт проверка,
+    // в окне не должен висеть старый IP, иначе кажется, что маршрут не сменился.
+    function clearResults() {
+        setChipText(elements.valIp, '—');
+        setChipText(elements.valLoc, '—');
+        setChipText(elements.valOrg, '—');
+        setChipText(elements.valLat, '—');
     }
 
     function setChipText(el, text) {
@@ -325,6 +348,7 @@ onReady(() => {
 
     window.addEventListener('check-progress', (e) => {
         const detail = e.detail || {};
+        if (isStaleRun(detail)) return;
         syncApi();
         if (detail.message) setStatus(detail.message, 'active');
         if (detail.progress !== undefined) setProgress(detail.progress, false);
@@ -333,6 +357,7 @@ onReady(() => {
 
     window.addEventListener('dns-result', (e) => {
         const detail = e.detail || {};
+        if (isStaleRun(detail)) return;
         syncApi();
         if (detail.dns_info) renderDnsInfo(detail.dns_info);
         if (detail.message) setStatus(detail.message, 'active');
@@ -341,6 +366,7 @@ onReady(() => {
 
     window.addEventListener('service-result', (e) => {
         const detail = e.detail || {};
+        if (isStaleRun(detail)) return;
         if (detail.service) {
             const idx = state.services.findIndex((s) => s.id === detail.service.id);
             if (idx >= 0) {
@@ -358,12 +384,14 @@ onReady(() => {
     // Немедленный сбой (IP/DNS) — показываем, не дожидаясь конца проверки.
     window.addEventListener('check-alert', (e) => {
         const detail = e.detail || {};
+        if (isStaleRun(detail)) return;
         showAlert(detail.level, detail.title, detail.message);
     });
 
     // Итоговая сводка: закрашивает/скрывает плашку после завершения.
     window.addEventListener('check-finished', (e) => {
         const detail = e.detail || {};
+        if (isStaleRun(detail)) return;
         if (detail.summary) applySummary(detail.summary);
     });
 
@@ -385,6 +413,8 @@ onReady(() => {
         if (state.isRunning) return;
         syncApi();
 
+        const runToken = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        state.runToken = runToken;
         state.isRunning = true;
         state.services = [];
         hideAlert();
@@ -393,21 +423,49 @@ onReady(() => {
         const port = parseInt(elements.proxyPort?.value, 10) || 7897;
         const group = elements.groupSelect?.value?.trim() || 'PROXY';
 
+        // Старые значения стираем сразу: иначе до конца проверки в окне
+        // висит IP предыдущей ноды и кажется, что маршрут не переключился.
+        clearResults();
+        renderServicesNow();
         showSkeleton();
         setProgress(0, true);
         setDnsLoading();
         setStatus(`Запуск проверки (режим: ${state.mode}, порт: ${port})...`, 'active');
 
+        // Страховка от зависшего запроса: через две минуты возвращаем
+        // управление в окно, чтобы проверку можно было повторить без
+        // перезапуска приложения.
+        const watchdog = setTimeout(() => {
+            if (state.runToken !== runToken) return;
+            state.runToken = null;
+            state.isRunning = false;
+            if (elements.runBtn) elements.runBtn.disabled = false;
+            setProgress(100, false);
+            showAlert(
+                'error',
+                'Проверка не ответила',
+                'За три минуты не пришёл ответ. Нажмите «Запустить проверку» ещё раз — перезапускать приложение не нужно.'
+            );
+            setStatus('Проверка не ответила за 3 минуты — запустите ещё раз', 'error');
+            try {
+                if (api && typeof api.cancel_check === 'function') api.cancel_check();
+            } catch (cancelErr) {
+                console.warn('Не удалось остановить проверку:', cancelErr);
+            }
+        }, CHECK_TIMEOUT_MS);
+
         try {
-            const res = await api.run_check(port, group, state.mode);
+            const res = await api.run_check(port, group, state.mode, runToken);
+            if (state.runToken !== runToken) return; // запуск уже неактуален
             if (!res) throw new Error('Пустой ответ от бэкенда');
 
             if (res.ip_info) renderIpInfo(res.ip_info);
             if (res.dns_info) renderDnsInfo(res.dns_info);
-            if (Array.isArray(res.results) && res.results.length > 0) {
-                state.services = res.results;
-                renderServicesNow();
-            }
+            // Пустой список — тоже валидный результат (например, фатальная
+            // ошибка проверки): таблицу всё равно перерисовываем, иначе она
+            // останется со скелетоном до перезапуска.
+            state.services = Array.isArray(res.results) ? res.results : [];
+            renderServicesNow();
             setProgress(100, false);
             if (res.summary) {
                 applySummary(res.summary);
@@ -423,6 +481,7 @@ onReady(() => {
                 setStatus('Проверка успешно завершена', 'success');
             }
         } catch (err) {
+            if (state.runToken !== runToken) return;
             console.error(err);
             const message = (err && (err.message || String(err))) || 'Ошибка связи';
             showAlert('error', 'Проверка не выполнена', message);
@@ -439,8 +498,11 @@ onReady(() => {
             renderServicesNow();
             setProgress(100, false);
         } finally {
-            state.isRunning = false;
-            if (elements.runBtn) elements.runBtn.disabled = false;
+            clearTimeout(watchdog);
+            if (state.runToken === runToken) {
+                state.isRunning = false;
+                if (elements.runBtn) elements.runBtn.disabled = false;
+            }
         }
     }
 

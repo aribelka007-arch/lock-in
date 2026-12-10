@@ -27,17 +27,31 @@ class Api:
         self._window_ref = window_ref
         self._emit_lock = threading.Lock()
         self._last_emit_ts = 0.0
+        # Активная проверка: нужна, чтобы перед новым запуском закрыть
+        # сессии предыдущего и не оставить сокеты на старом маршруте TUN.
+        self._check_lock = threading.Lock()
+        self._active_checker: Optional[Checker] = None
 
-    def _emit(self, event_name: str, data: dict, force: bool = False):
+    def _emit(
+        self,
+        event_name: str,
+        data: dict,
+        force: bool = False,
+        run_id: str = "",
+    ):
         if not self._window_ref:
             return
+        payload_data = dict(data)
+        if run_id:
+            # UI отбрасывает события опоздавшего предыдущего запуска.
+            payload_data["run_id"] = run_id
         with self._emit_lock:
             now = time.monotonic()
             if not force and (now - self._last_emit_ts) < 0.08:
                 return
             self._last_emit_ts = now
             try:
-                payload = json.dumps(data, ensure_ascii=False, default=str)
+                payload = json.dumps(payload_data, ensure_ascii=False, default=str)
                 script = (
                     f"window.dispatchEvent(new CustomEvent({json.dumps(event_name)}, "
                     f"{{ detail: {payload} }}));"
@@ -164,19 +178,40 @@ class Api:
             "warnings": warnings,
         }
 
-    def run_check(self, port: int = 7897, group: str = "PROXY", mode: str = "direct"):
-        """Точка входа из UI. Никогда не отдаёт сырой трейсбэк в интерфейс."""
+    def run_check(
+        self,
+        port: int = 7897,
+        group: str = "PROXY",
+        mode: str = "direct",
+        run_token: str = "",
+    ):
+        """Точка входа из UI. Никогда не отдаёт сырой трейсбэк в интерфейс.
+
+        run_token приходит из интерфейса и уходит обратно в каждом событии,
+        чтобы UI мог отбросить опоздавшие события предыдущего запуска.
+        """
+        token = str(run_token or "")
+        checker: Optional[Checker] = None
         try:
-            return self._run_check(port=port, group=group, mode=mode)
-        except Exception as e:
+            _proxy_port, proxy_url, mode = self._prepare_target(port, mode)
+            checker = Checker(mode=mode, proxy_url=proxy_url)
+            self._activate_checker(checker)
+            return self._run_check(checker, group, mode, token)
+        except Exception:
             logger.exception("Проверка прервана необработанной ошибкой")
             message = (
                 "Проверка не выполнена из-за внутренней ошибки — "
                 "подробности в логе приложения"
             )
             summary = self._fatal_summary(message)
-            self._emit("check-finished", {"summary": summary}, force=True)
+            self._emit(
+                "check-finished",
+                {"summary": summary},
+                force=True,
+                run_id=token,
+            )
             return {
+                "run_id": token,
                 "ip_info": {"success": False, "error": message},
                 "dns_info": {
                     "success": False,
@@ -191,8 +226,12 @@ class Api:
                 "results": [],
                 "summary": summary,
             }
+        finally:
+            if checker is not None:
+                self._deactivate_checker(checker)
 
-    def _run_check(self, port: int, group: str, mode: str):
+    @staticmethod
+    def _prepare_target(port, mode):
         try:
             proxy_port = int(port)
         except (TypeError, ValueError):
@@ -200,10 +239,45 @@ class Api:
         proxy_port = max(1, min(65535, proxy_port))
         if mode not in ("direct", "proxy", "all"):
             mode = "direct"
+        return proxy_port, f"http://127.0.0.1:{proxy_port}", mode
 
-        proxy_url = f"http://127.0.0.1:{proxy_port}"
-        checker = Checker(mode=mode, proxy_url=proxy_url)
+    def _activate_checker(self, checker: Checker) -> None:
+        """Закрывает сессии предыдущего запуска перед новым.
 
+        Так в окне не остаётся keep-alive сокетов, установленных на старом
+        маршруте TUN: новая проверка начинает с чистого сетевого состояния.
+        """
+        with self._check_lock:
+            previous = self._active_checker
+            self._active_checker = checker
+        if previous is not None and previous is not checker:
+            previous.close()
+
+    def _deactivate_checker(self, checker: Checker) -> None:
+        with self._check_lock:
+            if self._active_checker is checker:
+                self._active_checker = None
+        checker.close()
+
+    def cancel_check(self) -> bool:
+        """Закрывает соединения текущей проверки (вызывается из UI)."""
+        with self._check_lock:
+            checker = self._active_checker
+        if checker is None or getattr(checker, "closed", False):
+            return False
+        checker.close()
+        return True
+
+    def shutdown(self) -> None:
+        self.cancel_check()
+
+    def _run_check(
+        self,
+        checker: Checker,
+        group: str,
+        mode: str,
+        run_token: str,
+    ):
         self._emit(
             "check-progress",
             {
@@ -212,6 +286,7 @@ class Api:
                 "progress": 10,
             },
             force=True,
+            run_id=run_token,
         )
 
         ip_raw = checker.get_ip_info()
@@ -241,6 +316,7 @@ class Api:
                     "message": ip_info["error"],
                 },
                 force=True,
+                run_id=run_token,
             )
 
         self._emit(
@@ -252,6 +328,7 @@ class Api:
                 "ip_info": ip_info,
             },
             force=True,
+            run_id=run_token,
         )
 
         self._emit(
@@ -262,6 +339,7 @@ class Api:
                 "progress": 28,
             },
             force=True,
+            run_id=run_token,
         )
 
         try:
@@ -315,6 +393,7 @@ class Api:
                     "message": dns_info["detail"],
                 },
                 force=True,
+                run_id=run_token,
             )
 
         self._emit(
@@ -325,6 +404,7 @@ class Api:
                 "progress": 38,
             },
             force=True,
+            run_id=run_token,
         )
 
         services = list(config.SERVICES)
@@ -419,6 +499,7 @@ class Api:
                             "progress": progress_pct,
                         },
                         force=(completed == total),
+                        run_id=run_token,
                     )
 
         ordered_results = [
@@ -430,9 +511,11 @@ class Api:
             "check-finished",
             {"summary": summary, "progress": 100},
             force=True,
+            run_id=run_token,
         )
 
         return {
+            "run_id": run_token,
             "ip_info": ip_info,
             "dns_info": dns_info,
             "results": ordered_results,
@@ -572,7 +655,16 @@ def main():
     api._window_ref = window
     # icon= поддерживается Qt-бэкендом pywebview: иконка ставится до показа
     # окна, поэтому видна и в заголовке, и на панели задач.
-    webview.start(gui="qt", debug=False, icon=icon_path)
+    try:
+        webview.start(
+            gui="qt",
+            debug=False,
+            icon=icon_path,
+            storage_path=str(data_dir),
+        )
+    finally:
+        # При закрытии окна не оставляем сокеты активной проверки.
+        api.shutdown()
 
 
 if __name__ == "__main__":

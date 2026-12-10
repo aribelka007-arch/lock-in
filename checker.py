@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import threading
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -58,6 +59,80 @@ class Checker:
     def __init__(self, mode: Optional[str] = None, proxy_url: Optional[str] = None):
         self.mode = mode if mode is not None else config.MODE
         self.proxy_url = proxy_url if proxy_url is not None else config.PROXY_URL
+        # Сессии живут только на время одного сетевого запроса. Набор нужен,
+        # чтобы принудительно закрыть всё, если проверку останавливают или
+        # перезапускают (например, после смены ноды в TUN).
+        self._sessions: set[requests.Session] = set()
+        self._sessions_lock = threading.Lock()
+        self._closed = False
+
+    def _new_session(self) -> requests.Session:
+        """Создаёт отдельную сессию под один запрос.
+
+        keep-alive между запросами отключён сознательно: после смены ноды
+        в TUN ранее установленное соединение может остаться на старом
+        маршруте, и приложение продолжит видеть старый IP/DNS/статусы
+        сервисов, пока его не перезапустят. Новый TCP-connect всегда идёт
+        через актуальный маршрут.
+        """
+        session = requests.Session()
+        # Не подхватываем HTTP(S)_PROXY из окружения: маршрут задаёт режим
+        # проверки, а не переменные, выставленные при старте приложения.
+        session.trust_env = False
+        adapter = requests.adapters.HTTPAdapter(
+            pool_connections=1,
+            pool_maxsize=1,
+            max_retries=0,
+        )
+        session.mount("http://", adapter)
+        session.mount("https://", adapter)
+        session.headers.update(
+            {
+                "Connection": "close",
+                "Cache-Control": "no-cache",
+                "Pragma": "no-cache",
+            }
+        )
+        with self._sessions_lock:
+            if self._closed:
+                session.close()
+                raise requests.exceptions.ConnectionError(
+                    "Проверка остановлена до завершения запроса"
+                )
+            self._sessions.add(session)
+        return session
+
+    def _release_session(self, session: requests.Session) -> None:
+        with self._sessions_lock:
+            self._sessions.discard(session)
+        try:
+            session.close()
+        except Exception:
+            logger.debug("Не удалось закрыть HTTP-сессию", exc_info=True)
+
+    def close(self) -> None:
+        """Закрывает все сессии проверки, включая прерванный запуск."""
+        with self._sessions_lock:
+            self._closed = True
+            sessions = list(self._sessions)
+            self._sessions.clear()
+        for session in sessions:
+            try:
+                session.close()
+            except Exception:
+                logger.debug("Не удалось закрыть HTTP-сессию", exc_info=True)
+
+    @property
+    def closed(self) -> bool:
+        with self._sessions_lock:
+            return self._closed
+
+    def __enter__(self) -> "Checker":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self.close()
+        return False
 
     def _get_proxies(self) -> Optional[Dict[str, str]]:
         if self.mode in ("proxy", "all") and self.proxy_url:
@@ -130,24 +205,31 @@ class Checker:
 
     def _request(
         self,
-        session: requests.Session,
         method: str,
         url: str,
         **kwargs: Any,
     ) -> requests.Response:
         """Запрос с повтором при обрыве/таймауте и кратковременных 502-504.
 
-        Повторяются только транспортные ошибки: осмысленный HTTP-ответ
-        (401, 403, 404 и т. п.) возвращается сразу и не тратит время.
+        Каждая попытка выполняется в новой сессии: после смены ноды в TUN
+        это гарантирует свежий TCP-connect через актуальный маршрут, а не
+        переиспользование keep-alive сокета со старой ноды. Повторяются
+        только транспортные ошибки: осмысленный HTTP-ответ (401, 403,
+        404 и т. п.) возвращается сразу и не тратит время.
         """
         attempts = self._retry_attempts()
         last_exc: Optional[requests.RequestException] = None
 
         for attempt in range(1, attempts + 1):
+            session = self._new_session()
             try:
                 response = session.request(method=method, url=url, **kwargs)
+                # Тело читаем, пока сессия ещё жива. После close() содержимое
+                # ответа уже в памяти, и его можно разбирать дальше.
+                response.content
             except requests.RequestException as exc:
                 last_exc = exc
+                self._release_session(session)
                 if attempt >= attempts or not self._is_retryable(exc):
                     self._mark_attempts(exc, attempt)
                     raise
@@ -160,6 +242,13 @@ class Checker:
                 )
                 self._retry_backoff(attempt)
                 continue
+            except Exception:
+                self._release_session(session)
+                raise
+            else:
+                # Даже успешный ответ больше не держит сокет: следующая
+                # попытка/проверка создаст новое соединение.
+                self._release_session(session)
 
             if (
                 response.status_code in self.RETRYABLE_STATUS_CODES
@@ -290,17 +379,13 @@ class Checker:
         """
         start_time = time.time()
         try:
-            with requests.Session() as session:
-                # Игнорируем HTTP(S)_PROXY из окружения: режим проверки задаём явно.
-                session.trust_env = False
-                response = self._request(
-                    session,
-                    "GET",
-                    self.DNS_ECHO_URL,
-                    proxies=proxies,
-                    timeout=self._dns_timeout(short=proxies is None),
-                    headers={"User-Agent": "LOCK.IN/1.0"},
-                )
+            response = self._request(
+                "GET",
+                self.DNS_ECHO_URL,
+                proxies=proxies,
+                timeout=self._dns_timeout(short=proxies is None),
+                headers={"User-Agent": "LOCK.IN/1.0"},
+            )
             latency = round((time.time() - start_time) * 1000)
         except requests.RequestException as e:
             return {
@@ -528,15 +613,13 @@ class Checker:
         start_time = time.time()
 
         try:
-            with requests.Session() as session:
-                response = self._request(
-                    session,
-                    "GET",
-                    config.IPINFO_URL,
-                    proxies=proxies,
-                    timeout=self._timeout(),
-                    headers={"User-Agent": "ClashUnlockTester/1.0"},
-                )
+            response = self._request(
+                "GET",
+                config.IPINFO_URL,
+                proxies=proxies,
+                timeout=self._timeout(),
+                headers={"User-Agent": "ClashUnlockTester/1.0"},
+            )
             latency = round((time.time() - start_time) * 1000)
 
             if response.status_code == 200:
@@ -586,16 +669,14 @@ class Checker:
 
         start_time = time.time()
         try:
-            with requests.Session() as session:
-                response = self._request(
-                    session,
-                    method,
-                    url,
-                    proxies=proxies,
-                    timeout=self._timeout(),
-                    headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
-                    allow_redirects=True,
-                )
+            response = self._request(
+                method,
+                url,
+                proxies=proxies,
+                timeout=self._timeout(),
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                allow_redirects=True,
+            )
             latency = round((time.time() - start_time) * 1000)
             status_code = response.status_code
 
