@@ -1,4 +1,5 @@
 # LOCK.IN
+![LOCK.IN UI](screenshot.png)
 
 Приложение для Windows, которое показывает ваш IP, проверяет DNS и смотрит доступность
 популярных сервисов (ChatGPT, Claude, Gemini, YouTube, Netflix) — напрямую или через
