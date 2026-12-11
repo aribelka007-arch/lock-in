@@ -1,4 +1,40 @@
+// Единые правила порта для UI и бэкенда (config.py / proxy_port.py):
+// пустое значение — автопоиск, всё остальное должно быть целым числом
+// от 1 до 65535 без знака и дробной части. 0 и выход за диапазон — ошибка.
+const PROXY_PORT_MIN = 1;
+const PROXY_PORT_MAX = 65535;
+
+function validateProxyPort(value) {
+    const raw = String(value === null || value === undefined ? '' : value).trim();
+    if (!raw) {
+        return { port: null, auto: true, error: null };
+    }
+    if (!/^[0-9]+$/.test(raw)) {
+        return {
+            port: null,
+            auto: false,
+            error: `Порт «${raw}» некорректен: укажите целое число от ${PROXY_PORT_MIN} до ${PROXY_PORT_MAX}.`
+        };
+    }
+    const port = Number(raw);
+    if (!Number.isSafeInteger(port) || port < PROXY_PORT_MIN || port > PROXY_PORT_MAX) {
+        return {
+            port: null,
+            auto: false,
+            error: `Порт ${raw} вне диапазона: укажите целое число от ${PROXY_PORT_MIN} до ${PROXY_PORT_MAX}.`
+        };
+    }
+    return { port, auto: false, error: null };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+    module.exports = { PROXY_PORT_MIN, PROXY_PORT_MAX, validateProxyPort };
+}
+
 function onReady(fn) {
+    // В автотестах Node DOM отсутствует: файл подключается только ради
+    // чистых функций валидации.
+    if (typeof document === 'undefined') return;
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', fn);
     } else {
@@ -18,6 +54,8 @@ onReady(() => {
         // Настройки из бэкенда, явность выбора порта и последний маршрут.
         appInfo: null,
         portExplicit: false,
+        portFromEnv: false,
+        portError: null,
         lastTarget: null,
         lastDetection: null
     };
@@ -182,21 +220,16 @@ onReady(() => {
     window.addEventListener('pywebviewready', syncApi);
 
     function parsePort(value, fallback = DEFAULT_PORT) {
-        const raw = String(value === null || value === undefined ? '' : value).trim();
-        if (!raw) return fallback;
-        const parsed = Number(raw);
-        if (!Number.isFinite(parsed)) return fallback;
-        const port = Math.trunc(parsed);
-        if (port < 1) return fallback;
-        return Math.min(port, 65535);
+        const result = validateProxyPort(value);
+        return result.auto || result.error ? fallback : result.port;
     }
 
     function readStoredPort() {
         try {
             const raw = window.localStorage.getItem(PORT_STORAGE_KEY);
             if (!raw) return null;
-            const port = parseInt(raw, 10);
-            return Number.isFinite(port) && port >= 1 && port <= 65535 ? port : null;
+            const result = validateProxyPort(raw);
+            return result.auto || result.error ? null : result.port;
         } catch (err) {
             return null;
         }
@@ -219,12 +252,20 @@ onReady(() => {
     }
 
     function setPortValue(value, explicit) {
-        const port = parsePort(value, DEFAULT_PORT);
-        if (elements.proxyPort) elements.proxyPort.value = String(port);
-        state.portExplicit = Boolean(explicit);
+        const result = validateProxyPort(value);
+        if (result.error) {
+            if (elements.proxyPort) elements.proxyPort.value = '';
+            state.portExplicit = false;
+            state.portError = result.error;
+        } else {
+            const port = result.auto ? DEFAULT_PORT : result.port;
+            if (elements.proxyPort) elements.proxyPort.value = String(port);
+            state.portExplicit = Boolean(explicit);
+            state.portError = null;
+        }
         state.lastTarget = null;
         updateTargetPreview();
-        return port;
+        return result.port;
     }
 
     function setDetectBusy(busy) {
@@ -251,7 +292,21 @@ onReady(() => {
             return;
         }
 
-        const fallbackPort = parsePort(elements.proxyPort?.value, 0) || DEFAULT_PORT;
+        if (info && info.error) {
+            elements.proxyTarget.textContent = 'некорректный порт';
+            setNote(info.error, true);
+            return;
+        }
+
+        const inputCheck = validateProxyPort(elements.proxyPort?.value);
+        const inputError = inputCheck.error || (inputCheck.auto ? state.portError : null);
+        if (inputError) {
+            elements.proxyTarget.textContent = 'некорректный порт';
+            setNote(inputError, true);
+            return;
+        }
+
+        const fallbackPort = inputCheck.auto ? DEFAULT_PORT : inputCheck.port;
         const port = info && info.port ? info.port : fallbackPort;
         const host = (info && info.host) || (state.appInfo && state.appInfo.proxy_host) || '127.0.0.1';
         const label = (info && info.proxy_label) || `${host}:${port}`;
@@ -289,9 +344,18 @@ onReady(() => {
     function applyServerTarget(target) {
         if (!target) return;
         state.lastTarget = target;
-        if (target.auto && target.port && elements.proxyPort) {
-            elements.proxyPort.value = String(parsePort(target.port, DEFAULT_PORT));
-            state.portExplicit = false;
+        if (target.error) {
+            state.portError = target.error;
+            setStatus(target.error, 'error');
+            showAlert('error', 'Некорректный порт прокси', target.error);
+        } else if (target.auto) {
+            const check = validateProxyPort(target.port);
+            if (!check.error && !check.auto && elements.proxyPort) {
+                elements.proxyPort.value = String(check.port);
+                state.portExplicit = false;
+                state.portFromEnv = false;
+                state.portError = null;
+            }
         }
         updateTargetPreview(target);
     }
@@ -312,6 +376,8 @@ onReady(() => {
             const result = await api.detect_proxy_port();
             state.lastDetection = result || null;
             state.portExplicit = false;
+            state.portFromEnv = false;
+            state.portError = null;
             clearStoredPort();
 
             const port = parsePort(result && result.port, DEFAULT_PORT);
@@ -382,14 +448,32 @@ onReady(() => {
         }
         const defaultPort = parsePort(state.appInfo.default_port, DEFAULT_PORT);
         const savedPort = readStoredPort();
+        const envCheck = state.appInfo.port_from_env
+            ? validateProxyPort(state.appInfo.proxy_port)
+            : null;
+        const envError = envCheck && (envCheck.error || envCheck.auto)
+            ? `CLASH_PROXY_PORT задан некорректно: укажите целое число от ${PROXY_PORT_MIN} до ${PROXY_PORT_MAX} или уберите переменную окружения.`
+            : null;
 
         if (savedPort !== null) {
             setPortValue(savedPort, true);
             setStatus(`Порт прокси сохранён вручную: ${savedPort}`, 'neutral');
-        } else if (state.appInfo.port_from_env) {
-            const envPort = parsePort(state.appInfo.proxy_port, defaultPort);
-            setPortValue(envPort, true);
-            setStatus(`Порт прокси из CLASH_PROXY_PORT: ${envPort}`, 'neutral');
+            if (envError) {
+                showAlert('error', 'Некорректный порт из CLASH_PROXY_PORT', envError);
+            }
+        } else if (envCheck) {
+            if (envError) {
+                if (elements.proxyPort) elements.proxyPort.value = '';
+                state.portExplicit = false;
+                state.portError = envError;
+                updateTargetPreview();
+                setStatus('CLASH_PROXY_PORT задан некорректно — проверьте переменную окружения', 'error');
+                showAlert('error', 'Некорректный порт из CLASH_PROXY_PORT', envError);
+            } else {
+                state.portFromEnv = true;
+                setPortValue(envCheck.port, true);
+                setStatus(`Порт прокси из CLASH_PROXY_PORT: ${envCheck.port}`, 'neutral');
+            }
         } else {
             setPortValue(defaultPort, false);
             await detectPort({ announce: false });
@@ -723,7 +807,11 @@ onReady(() => {
         syncApi();
         if (detail.target) {
             applyServerTarget(detail.target);
-            if (detail.target.mode !== 'direct' && detail.target.port_open === false) {
+            if (
+                detail.target.mode !== 'direct'
+                && detail.target.port_open === false
+                && !detail.target.error
+            ) {
                 showAlert(
                     'warning',
                     'Локальный прокси не найден',
@@ -732,7 +820,9 @@ onReady(() => {
                 );
             }
         }
-        if (detail.message) setStatus(detail.message, 'active');
+        if (detail.message && !(detail.target && detail.target.error)) {
+            setStatus(detail.message, 'active');
+        }
         if (detail.progress !== undefined) setProgress(detail.progress, false);
         if (detail.ip_info) renderIpInfo(detail.ip_info);
     });
@@ -794,16 +884,37 @@ onReady(() => {
 
     if (elements.proxyPort) {
         elements.proxyPort.addEventListener('input', () => {
-            state.portExplicit = true;
+            const check = validateProxyPort(elements.proxyPort.value);
+            state.portExplicit = !check.auto;
+            state.portFromEnv = false;
+            state.portError = check.error || null;
             state.lastTarget = null;
             state.lastDetection = null;
             updateTargetPreview();
         });
         elements.proxyPort.addEventListener('change', () => {
-            const port = parsePort(elements.proxyPort.value, DEFAULT_PORT);
-            elements.proxyPort.value = String(port);
-            state.portExplicit = true;
-            saveStoredPort(port);
+            const check = validateProxyPort(elements.proxyPort.value);
+            state.portFromEnv = false;
+            state.lastTarget = null;
+            state.lastDetection = null;
+            if (check.error) {
+                // Некорректный явный порт не заменяем молча на 10809.
+                state.portExplicit = true;
+                state.portError = check.error;
+                setStatus(check.error, 'error');
+                showAlert('error', 'Некорректный порт прокси', check.error);
+                updateTargetPreview();
+                return;
+            }
+            state.portError = null;
+            if (check.auto) {
+                state.portExplicit = false;
+                clearStoredPort();
+            } else {
+                elements.proxyPort.value = String(check.port);
+                state.portExplicit = true;
+                saveStoredPort(check.port);
+            }
             updateTargetPreview();
         });
     }
@@ -832,6 +943,14 @@ onReady(() => {
         if (state.isRunning) return;
         syncApi();
 
+        const portCheck = validateProxyPort(elements.proxyPort?.value);
+        const portError = portCheck.error || (portCheck.auto ? state.portError : null);
+        if (portError) {
+            setStatus(portError, 'error');
+            showAlert('error', 'Некорректный порт прокси', portError);
+            return;
+        }
+
         const runToken = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         state.runToken = runToken;
         state.isRunning = true;
@@ -839,9 +958,9 @@ onReady(() => {
         hideAlert();
         if (elements.runBtn) elements.runBtn.disabled = true;
 
-        const port = parsePort(elements.proxyPort?.value, 0);
+        const port = portCheck.auto ? null : portCheck.port;
         const group = elements.groupSelect?.value?.trim() || 'PROXY';
-        if (state.portExplicit && port > 0) saveStoredPort(port);
+        if (state.portExplicit && !state.portFromEnv && port !== null) saveStoredPort(port);
         const modeLabel = state.mode === 'proxy'
             ? 'Proxy'
             : (state.mode === 'all' ? 'All Nodes' : 'Direct');
@@ -913,6 +1032,7 @@ onReady(() => {
                 res.target
                 && res.target.mode !== 'direct'
                 && res.target.port_open === false
+                && !res.target.error
                 && (!res.summary || res.summary.level === 'ok')
             ) {
                 showAlert(

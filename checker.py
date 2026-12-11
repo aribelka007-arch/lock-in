@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 import requests
 
 from config import config
+from proxy_port import format_proxy_label, format_proxy_url
 
 
 logger = logging.getLogger("lockin.checker")
@@ -58,7 +59,11 @@ class Checker:
 
     def __init__(self, mode: Optional[str] = None, proxy_url: Optional[str] = None):
         self.mode = mode if mode is not None else config.MODE
-        self.proxy_url = proxy_url if proxy_url is not None else config.PROXY_URL
+        self.proxy_url = (
+            proxy_url
+            if proxy_url is not None
+            else format_proxy_url(config.PROXY_HOST, config.PROXY_PORT)
+        )
         # Сессии живут только на время одного сетевого запроса. Набор нужен,
         # чтобы принудительно закрыть всё, если проверку останавливают или
         # перезапускают (например, после смены ноды в TUN).
@@ -156,15 +161,20 @@ class Checker:
         return (connect_t, read_t)
 
     def _proxy_label(self) -> str:
-        """Короткая подпись прокси для сообщений: 127.0.0.1:10809."""
+        """Короткая подпись прокси для сообщений: 127.0.0.1:10809 / [::1]:10809."""
         raw = (self.proxy_url or "").strip()
         if not raw:
-            return f"{config.PROXY_HOST}:{config.PROXY_PORT}"
+            return format_proxy_label(config.PROXY_HOST, config.PROXY_PORT)
 
-        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
-        host = parsed.hostname or config.PROXY_HOST
-        port = parsed.port or config.PROXY_PORT
-        return f"{host}:{port}"
+        try:
+            parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+            host = parsed.hostname or config.PROXY_HOST
+            port = parsed.port or config.PROXY_PORT
+        except ValueError:
+            # Битая запись URL не должна превращать сетевую ошибку во
+            # внутреннюю: подпись просто откатывается к настройкам конфига.
+            return format_proxy_label(config.PROXY_HOST, config.PROXY_PORT)
+        return format_proxy_label(host, port)
 
     def _route_label(self) -> str:
         """Понятная подпись маршрута для лога: «прокси 127.0.0.1:10809»."""

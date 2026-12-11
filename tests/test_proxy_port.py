@@ -5,20 +5,37 @@
 """
 
 import os
+import pathlib
 import socket
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from config import config
+import requests
+
+from checker import Checker
+from config import (
+    ProxyPortError,
+    config,
+    resolve_env_proxy_port,
+    validate_proxy_port,
+)
 from main import Api, build_diagnostics_report, get_log_path
 from proxy_port import (
     candidate_ports,
     detect_open_proxy_port,
+    format_proxy_label,
+    format_proxy_url,
     normalize_host,
     probe_port,
+    proxy_target,
     resolve_proxy_port,
 )
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def _closed_local_port() -> int:
@@ -63,6 +80,7 @@ class ProxyPortConfigTests(unittest.TestCase):
         self.assertEqual(normalize_host("8.8.8.8"), "127.0.0.1")
         self.assertEqual(normalize_host("example.com"), "127.0.0.1")
         self.assertEqual(normalize_host("127.0.0.2"), "127.0.0.2")
+        self.assertEqual(normalize_host("[::1]"), "::1")
 
 
 class ProxyPortDetectionTests(unittest.TestCase):
@@ -80,19 +98,37 @@ class ProxyPortDetectionTests(unittest.TestCase):
         self.assertEqual(result["open_port"], open_port)
         self.assertIn(str(open_port), result["proxy_label"])
 
-    def test_no_open_port_keeps_default_10809(self):
+    def test_no_open_port_keeps_fallback_port(self):
         closed_ports = [_closed_local_port() for _ in range(3)]
-        result = detect_open_proxy_port(
-            host="127.0.0.1",
-            candidates=closed_ports,
-            timeout=0.1,
-        )
+        fallback = _closed_local_port()
+        with patch.object(config, "DEFAULT_PROXY_PORT", fallback):
+            result = detect_open_proxy_port(
+                host="127.0.0.1",
+                candidates=closed_ports,
+                timeout=0.1,
+            )
 
         self.assertFalse(result["found"], result)
-        self.assertEqual(result["port"], 10809)
+        self.assertEqual(result["port"], fallback)
         self.assertIsNone(result["open_port"])
         self.assertIn("не найден", result["message"])
-        self.assertIn("10809", result["message"])
+        self.assertIn(str(fallback), result["message"])
+
+    def test_fallback_port_is_probed_even_if_not_in_candidates(self):
+        closed = _closed_local_port()
+        with _ListeningPort() as open_fallback:
+            with patch.object(config, "DEFAULT_PROXY_PORT", open_fallback):
+                result = detect_open_proxy_port(
+                    host="127.0.0.1",
+                    candidates=[closed],
+                    timeout=0.3,
+                )
+
+        self.assertTrue(result["found"], result)
+        self.assertEqual(result["port"], open_fallback)
+        self.assertEqual(result["open_port"], open_fallback)
+        self.assertIn(open_fallback, [probe["port"] for probe in result["probes"]])
+        self.assertIn(open_fallback, result["candidates"])
 
     def test_explicit_closed_port_is_not_overwritten(self):
         closed = _closed_local_port()
@@ -126,6 +162,89 @@ class ProxyPortDetectionTests(unittest.TestCase):
         self.assertEqual(result["port"], closed)
 
 
+class IPv6ProxyUrlTests(unittest.TestCase):
+    def test_format_helpers_bracket_ipv6(self):
+        self.assertEqual(format_proxy_url("::1", 10809), "http://[::1]:10809")
+        self.assertEqual(format_proxy_label("::1", 10809), "[::1]:10809")
+        self.assertEqual(format_proxy_url("[::1]", 10809), "http://[::1]:10809")
+        self.assertEqual(
+            format_proxy_url("127.0.0.1", 10809), "http://127.0.0.1:10809"
+        )
+
+    def test_direct_target_forms_valid_ipv6_url(self):
+        target = proxy_target(10809, host="::1", mode="direct")
+
+        self.assertEqual(target["host"], "::1")
+        self.assertEqual(target["proxy_url"], "http://[::1]:10809")
+        self.assertEqual(target["proxy_label"], "[::1]:10809")
+
+    def test_explicit_ipv6_port_keeps_valid_url(self):
+        closed = _closed_local_port()
+        probe = {
+            "host": "::1",
+            "port": closed,
+            "open": False,
+            "latency_ms": 0.1,
+            "error": "ConnectionRefusedError",
+        }
+        with patch("proxy_port.probe_port", return_value=probe):
+            result = resolve_proxy_port(closed, host="::1", timeout=0.1)
+
+        self.assertFalse(result["found"])
+        self.assertEqual(result["proxy_url"], f"http://[::1]:{closed}")
+        self.assertEqual(result["proxy_label"], f"[::1]:{closed}")
+        self.assertIn(f"[::1]:{closed}", result["message"])
+
+    def test_auto_detection_forms_valid_ipv6_url(self):
+        fallback = _closed_local_port()
+        probe = {
+            "host": "::1",
+            "port": fallback,
+            "open": False,
+            "latency_ms": 0.1,
+            "error": "ConnectionRefusedError",
+        }
+        with patch.object(config, "DEFAULT_PROXY_PORT", fallback):
+            with patch("proxy_port.probe_port", return_value=probe):
+                result = detect_open_proxy_port(
+                    host="::1",
+                    candidates=[fallback],
+                    timeout=0.1,
+                )
+
+        self.assertFalse(result["found"])
+        self.assertEqual(result["port"], fallback)
+        self.assertEqual(result["proxy_url"], f"http://[::1]:{fallback}")
+        self.assertIn("[::1]", result["message"])
+
+
+class CheckerIPv6Tests(unittest.TestCase):
+    def test_default_url_brackets_ipv6_host(self):
+        with patch.object(config, "PROXY_HOST", "::1"):
+            with patch.object(config, "PROXY_PORT", 10809):
+                checker = Checker(mode="proxy")
+
+        self.assertEqual(checker.proxy_url, "http://[::1]:10809")
+        self.assertEqual(checker._proxy_label(), "[::1]:10809")
+
+    def test_broken_proxy_url_does_not_raise_in_label(self):
+        expected = format_proxy_label(config.PROXY_HOST, config.PROXY_PORT)
+        for raw in ("http://::1:10809", "http://[::1:10809", "http://[localhost]:10809"):
+            with self.subTest(raw=raw):
+                checker = Checker(mode="proxy", proxy_url=raw)
+                self.assertEqual(checker._proxy_label(), expected)
+
+    def test_network_error_is_not_reported_as_internal(self):
+        checker = Checker(mode="proxy", proxy_url="http://[::1]:10809")
+        error = requests.exceptions.ConnectionError("Connection refused")
+        with patch.object(checker, "_request", side_effect=error):
+            result = checker.get_ip_info()
+
+        self.assertFalse(result["success"])
+        self.assertIn("Прокси", result["error"])
+        self.assertNotIn("Внутренняя", result["error"])
+
+
 class ApiProxySettingsTests(unittest.TestCase):
     def test_prepare_target_direct_uses_default_without_probe(self):
         port, url, mode, target = Api._prepare_target(None, "direct")
@@ -144,6 +263,15 @@ class ApiProxySettingsTests(unittest.TestCase):
         self.assertFalse(target["port_open"])
         self.assertFalse(target["auto"])
         self.assertIn(str(closed), target["message"])
+
+    def test_prepare_target_refuses_invalid_port(self):
+        for value in (0, "abc", 70000):
+            with self.subTest(value=value):
+                port, url, mode, target = Api._prepare_target(value, "proxy")
+                self.assertIsNone(port)
+                self.assertIsNone(url)
+                self.assertEqual(mode, "proxy")
+                self.assertIsNotNone(target["error"])
 
     def test_app_info_reports_defaults_and_paths(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -193,6 +321,158 @@ class ApiProxySettingsTests(unittest.TestCase):
         self.assertIn("Последний маршрут", report)
         self.assertIn("10809", report)
         self.assertIn("lockin.log", report)
+
+
+class ProxyPortValidationTests(unittest.TestCase):
+    def test_valid_ports_are_accepted(self):
+        self.assertEqual(validate_proxy_port(10809), 10809)
+        self.assertEqual(validate_proxy_port("10809"), 10809)
+        self.assertEqual(validate_proxy_port(" 1 "), 1)
+        self.assertEqual(validate_proxy_port(65535), 65535)
+        self.assertEqual(validate_proxy_port(10809.0), 10809)
+
+    def test_empty_value_means_auto_only_when_allowed(self):
+        self.assertIsNone(validate_proxy_port(None))
+        self.assertIsNone(validate_proxy_port(""))
+        self.assertIsNone(validate_proxy_port("   "))
+        with self.assertRaises(ProxyPortError):
+            validate_proxy_port("", allow_auto=False)
+
+    def test_invalid_values_are_rejected(self):
+        values = (
+            0,
+            -1,
+            65536,
+            "0",
+            "-1",
+            "65536",
+            "abc",
+            "10809.5",
+            "+10809",
+            "1e4",
+            True,
+            10809.5,
+        )
+        for value in values:
+            with self.subTest(value=value):
+                with self.assertRaises(ProxyPortError):
+                    validate_proxy_port(value)
+
+    def test_candidates_ignore_invalid_values(self):
+        self.assertEqual(
+            candidate_ports([0, 65536, "+10809", "abc", 10808, "10808", 1]),
+            [10808, 1],
+        )
+
+
+class EnvProxyPortTests(unittest.TestCase):
+    def test_valid_env_value_is_used(self):
+        self.assertEqual(resolve_env_proxy_port("10809", 10809), (10809, True, None))
+        self.assertEqual(resolve_env_proxy_port(" 7897 ", 10809), (7897, True, None))
+
+    def test_blank_env_value_means_unset(self):
+        self.assertEqual(resolve_env_proxy_port(None, 10809), (10809, False, None))
+        self.assertEqual(resolve_env_proxy_port("   ", 10809), (10809, False, None))
+
+    def test_invalid_env_value_is_explicit_error(self):
+        for raw in ("0", "-1", "70000", "abc", "10809.5"):
+            with self.subTest(raw=raw):
+                port, from_env, error = resolve_env_proxy_port(raw, 10809)
+                self.assertEqual(port, 0)
+                self.assertTrue(from_env)
+                self.assertIsNotNone(error)
+                self.assertIn("CLASH_PROXY_PORT", error)
+
+
+class EnvConfigLoadingTests(unittest.TestCase):
+    """Проверяет, что config.py реально применяет правило при импорте."""
+
+    def _load_config(self, value):
+        code = (
+            "from config import config; "
+            "print(config.PROXY_PORT, config.PROXY_PORT_FROM_ENV, "
+            "bool(config.PROXY_PORT_ERROR))"
+        )
+        env = dict(os.environ)
+        if value is None:
+            env.pop("CLASH_PROXY_PORT", None)
+        else:
+            env["CLASH_PROXY_PORT"] = value
+        output = subprocess.check_output(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            env=env,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        return output.strip()
+
+    def test_default_without_env(self):
+        self.assertEqual(self._load_config(None), "10809 False False")
+
+    def test_valid_env(self):
+        self.assertEqual(self._load_config("7897"), "7897 True False")
+
+    def test_invalid_env_is_not_replaced_by_default(self):
+        for raw in ("0", "70000", "abc", "10809.5"):
+            with self.subTest(raw=raw):
+                self.assertEqual(self._load_config(raw), "0 True True")
+
+
+class InvalidExplicitPortTests(unittest.TestCase):
+    def test_invalid_port_is_refused_without_autodetect(self):
+        with patch("proxy_port.detect_open_proxy_port") as detect:
+            detect.side_effect = AssertionError("автопоиск не должен запускаться")
+            result = resolve_proxy_port(0, host="127.0.0.1")
+
+        detect.assert_not_called()
+        self.assertFalse(result["auto"])
+        self.assertFalse(result["found"])
+        self.assertIsNone(result["port"])
+        self.assertIsNone(result["proxy_url"])
+        self.assertIsNotNone(result["error"])
+        self.assertIn("1", result["message"])
+
+    def test_non_numeric_and_out_of_range_ports_are_refused(self):
+        for value in ("abc", "10809.5", "+10809", 70000, -1):
+            with self.subTest(value=value):
+                with patch("proxy_port.detect_open_proxy_port") as detect:
+                    detect.side_effect = AssertionError("автопоиск не должен запускаться")
+                    result = resolve_proxy_port(value, host="127.0.0.1")
+                detect.assert_not_called()
+                self.assertIsNone(result["port"])
+                self.assertIsNotNone(result["error"])
+
+    def test_empty_port_still_autodetects(self):
+        fake = {
+            "host": "127.0.0.1",
+            "port": 10809,
+            "open_port": None,
+            "found": False,
+            "auto": True,
+            "proxy_url": "http://127.0.0.1:10809",
+            "proxy_label": "127.0.0.1:10809",
+            "message": "Локальный прокси не найден",
+            "candidates": [10809],
+            "probes": [],
+        }
+        for value in (None, "", "   "):
+            with self.subTest(value=value):
+                with patch(
+                    "proxy_port.detect_open_proxy_port", return_value=fake
+                ) as detect:
+                    result = resolve_proxy_port(value, host="127.0.0.1")
+                detect.assert_called_once()
+                self.assertTrue(result["auto"])
+
+    def test_proxy_target_exposes_error_without_probe(self):
+        with patch("proxy_port.probe_port") as probe:
+            target = proxy_target(0, host="127.0.0.1", mode="proxy")
+
+        probe.assert_not_called()
+        self.assertIsNone(target["port"])
+        self.assertIsNotNone(target["error"])
+        self.assertFalse(target["auto"])
 
 
 if __name__ == "__main__":
