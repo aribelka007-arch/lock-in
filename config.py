@@ -258,6 +258,13 @@ class Config:
     # (0.6 с, затем 1.2 с) и ограничена тремя секундами в checker.py.
     RETRY_BACKOFF = _env_float("TEST_RETRY_BACKOFF", 0.6)
 
+    # P0.3: предел тела HTTP-ответа, которое читается в память. Ограничение
+    # защищает от гигантских ответов/подмены страницы: тело сверх лимита
+    # обрезается, а статус ответа по-прежнему классифицируется. 1 МиБ с
+    # запасом покрывает JSON ipinfo/DNS; при необходимости меняется через
+    # TEST_MAX_RESPONSE_BYTES.
+    MAX_RESPONSE_BYTES = _env_int("TEST_MAX_RESPONSE_BYTES", 1024 * 1024)
+
     IPINFO_URL = "https://ipinfo.io/json"
 
     SERVICES = [

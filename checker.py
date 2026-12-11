@@ -33,6 +33,14 @@ class Checker:
     # шлюз ещё не переключил маршрут и отвечает 502/503/504.
     RETRYABLE_STATUS_CODES = (502, 503, 504)
 
+    # P0.3: предохранитель от неограниченного чтения тела ответа. Тело
+    # читается потоково кусками не больше BODY_CHUNK_SIZE и обрезается на
+    # MAX_RESPONSE_BYTES (значение по умолчанию, если конфиг недоступен).
+    # Лимит нужен только для защиты памяти: классификация HTTP-статуса
+    # выполняется по коду ответа и от полноты тела не зависит.
+    DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
+    BODY_CHUNK_SIZE = 64 * 1024
+
     # Результат проверки сервиса разделён на три независимых слоя:
     # соединение, получение HTTP-ответа и подтверждённая доступность.
     CONNECTION_OK = "ok"
@@ -251,6 +259,109 @@ class Checker:
             # проверка не должна падать даже на нестандартном исключении.
             pass
 
+    def _max_response_bytes(self) -> int:
+        """Предел читаемого тела ответа в байтах.
+
+        Значение берётся из config.MAX_RESPONSE_BYTES (переменная окружения
+        TEST_MAX_RESPONSE_BYTES). Некорректное или неположительное значение
+        откатывается к DEFAULT_MAX_RESPONSE_BYTES, чтобы лимит нельзя было
+        случайно отключить.
+        """
+        value = getattr(
+            config, "MAX_RESPONSE_BYTES", self.DEFAULT_MAX_RESPONSE_BYTES
+        )
+        if isinstance(value, bool):
+            return self.DEFAULT_MAX_RESPONSE_BYTES
+        try:
+            limit = int(value)
+        except (TypeError, ValueError):
+            return self.DEFAULT_MAX_RESPONSE_BYTES
+        if limit <= 0:
+            return self.DEFAULT_MAX_RESPONSE_BYTES
+        return limit
+
+    @classmethod
+    def _read_limited_body(
+        cls, response: requests.Response, limit: int
+    ) -> tuple[bytes, bool]:
+        """Читает тело ответа не больше limit байт.
+
+        Возвращает (тело, признак_обрезки). При превышении лимита чтение
+        прекращается, соединение закрывается, а тело обрезается до limit:
+        остаток большого ответа не попадает в память. Если сервер заранее
+        сообщил Content-Length больше лимита, тело не читается вовсе.
+
+        Прочитанное тело кладётся в response._content, поэтому response.json()
+        и response.content работают как раньше. Признак обрезки сохраняется в
+        response._lockin_body_truncated, фактический размер — в
+        response._lockin_body_bytes.
+        """
+        response_limit = max(0, int(limit))
+        chunks: List[bytes] = []
+        total = 0
+        truncated = False
+
+        declared_length: Optional[int] = None
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            try:
+                raw_length = headers.get("Content-Length")
+            except Exception:
+                raw_length = None
+            if raw_length is not None:
+                try:
+                    declared_length = int(str(raw_length).strip())
+                except (TypeError, ValueError):
+                    declared_length = None
+
+        if declared_length is not None and declared_length > response_limit:
+            # Читать заведомо лишнее незачем: статус уже получен, а тело
+            # проверкам доступности не требуется.
+            truncated = True
+        else:
+            try:
+                for chunk in response.iter_content(chunk_size=cls.BODY_CHUNK_SIZE):
+                    if not chunk:
+                        continue
+                    remaining = response_limit - total
+                    if len(chunk) > remaining:
+                        if remaining > 0:
+                            chunks.append(chunk[:remaining])
+                            total += remaining
+                        truncated = True
+                        break
+                    chunks.append(chunk)
+                    total += len(chunk)
+            except BaseException:
+                try:
+                    response.close()
+                except Exception:
+                    logger.debug(
+                        "Не удалось закрыть ответ после ошибки чтения",
+                        exc_info=True,
+                    )
+                raise
+
+        body = b"".join(chunks)
+        try:
+            response._content = body
+            response._content_consumed = True
+            response._lockin_body_truncated = truncated
+            response._lockin_body_bytes = total
+        except Exception:
+            # Заглушка ответа в тестах может запрещать запись атрибутов;
+            # это не должно ломать саму проверку.
+            logger.debug("Не удалось сохранить тело ответа", exc_info=True)
+
+        if truncated:
+            try:
+                response.close()
+            except Exception:
+                logger.debug(
+                    "Не удалось закрыть обрезанный ответ", exc_info=True
+                )
+        return body, truncated
+
     def _request(
         self,
         method: str,
@@ -279,10 +390,28 @@ class Checker:
                 attempts,
             )
             try:
+                # stream=True обязателен: иначе requests прочитает всё тело
+                # в память до того, как сработает наш лимит.
+                kwargs["stream"] = True
                 response = session.request(method=method, url=url, **kwargs)
-                # Тело читаем, пока сессия ещё жива. После close() содержимое
-                # ответа уже в памяти, и его можно разбирать дальше.
-                response.content
+                if (
+                    response.status_code in self.RETRYABLE_STATUS_CODES
+                    and attempt < attempts
+                ):
+                    logger.warning(
+                        "Повтор запроса (%s/%s) к %s после HTTP %s",
+                        attempt,
+                        attempts,
+                        url,
+                        response.status_code,
+                    )
+                    response.close()
+                    self._release_session(session)
+                    self._retry_backoff(attempt)
+                    continue
+                # Тело читаем, пока сессия ещё жива, но не больше лимита:
+                # остаток большого ответа не попадает в память.
+                self._read_limited_body(response, self._max_response_bytes())
             except requests.RequestException as exc:
                 last_exc = exc
                 self._release_session(session)
@@ -305,21 +434,6 @@ class Checker:
                 # Даже успешный ответ больше не держит сокет: следующая
                 # попытка/проверка создаст новое соединение.
                 self._release_session(session)
-
-            if (
-                response.status_code in self.RETRYABLE_STATUS_CODES
-                and attempt < attempts
-            ):
-                logger.warning(
-                    "Повтор запроса (%s/%s) к %s после HTTP %s",
-                    attempt,
-                    attempts,
-                    url,
-                    response.status_code,
-                )
-                response.close()
-                self._retry_backoff(attempt)
-                continue
 
             return response
 
