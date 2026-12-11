@@ -33,6 +33,30 @@ class Checker:
     # шлюз ещё не переключил маршрут и отвечает 502/503/504.
     RETRYABLE_STATUS_CODES = (502, 503, 504)
 
+    # Результат проверки сервиса разделён на три независимых слоя:
+    # соединение, получение HTTP-ответа и подтверждённая доступность.
+    CONNECTION_OK = "ok"
+    CONNECTION_TIMEOUT = "timeout"
+    CONNECTION_ERROR = "connection_error"
+    CONNECTION_REQUEST_ERROR = "request_error"
+    CONNECTION_NOT_CHECKED = "not_checked"
+
+    AVAILABILITY_AVAILABLE = "available"
+    AVAILABILITY_REDIRECT = "redirect"
+    AVAILABILITY_AUTH_REQUIRED = "auth_required"
+    AVAILABILITY_ACCESS_DENIED = "access_denied"
+    AVAILABILITY_NOT_FOUND = "not_found"
+    AVAILABILITY_SERVER_ERROR = "server_error"
+    AVAILABILITY_HTTP_ERROR = "http_error"
+    AVAILABILITY_INVALID_CONFIG = "invalid_config"
+    AVAILABILITY_INTERNAL_ERROR = "internal_error"
+    # Для случая «HTTP-ответа нет» слой доступности повторяет слой
+    # соединения, но константы объявлены отдельно: потребители не должны
+    # зависеть от случайного совпадения строк.
+    AVAILABILITY_TIMEOUT = CONNECTION_TIMEOUT
+    AVAILABILITY_CONNECTION_ERROR = CONNECTION_ERROR
+    AVAILABILITY_REQUEST_ERROR = CONNECTION_REQUEST_ERROR
+
     PROXY_ERROR_MARKERS = (
         "proxyerror",
         "unable to connect to proxy",
@@ -777,7 +801,171 @@ class Checker:
                 "latency_ms": latency,
             }
 
+    @staticmethod
+    def _status_group(status_code: int) -> str:
+        """Группа HTTP-статуса для прозрачного разбора результата."""
+        if 200 <= status_code < 300:
+            return "2xx"
+        if 300 <= status_code < 400:
+            return "3xx"
+        if status_code == 401:
+            return "401"
+        if status_code == 403:
+            return "403"
+        if status_code == 404:
+            return "404"
+        if 500 <= status_code < 600:
+            return "5xx"
+        if 400 <= status_code < 500:
+            return "4xx"
+        return "other"
+
+    @classmethod
+    def _classify_connection_error(cls, exc: Exception) -> str:
+        """Отличает тайм-аут от прочей ошибки соединения.
+
+        Это слой сети: HTTP-ответа в обоих случаях нет, поэтому такой
+        результат нельзя смешивать со статусами 4xx/5xx.
+        """
+        text = f"{type(exc).__name__}: {exc}".lower()
+        if isinstance(exc, requests.exceptions.Timeout) or any(
+            marker in text for marker in cls.TIMEOUT_MARKERS
+        ):
+            return cls.CONNECTION_TIMEOUT
+        if isinstance(exc, requests.exceptions.ConnectionError):
+            return cls.CONNECTION_ERROR
+        return cls.CONNECTION_REQUEST_ERROR
+
+    @classmethod
+    def _availability_for_connection(cls, connection: str) -> str:
+        """Переводит слой соединения в явную категорию доступности."""
+        return {
+            cls.CONNECTION_TIMEOUT: cls.AVAILABILITY_TIMEOUT,
+            cls.CONNECTION_ERROR: cls.AVAILABILITY_CONNECTION_ERROR,
+            cls.CONNECTION_REQUEST_ERROR: cls.AVAILABILITY_REQUEST_ERROR,
+        }.get(connection, cls.AVAILABILITY_CONNECTION_ERROR)
+
+    @classmethod
+    def _classify_http_response(
+        cls, status_code: int, expected_statuses: List[int]
+    ) -> Dict[str, Any]:
+        """Разбирает полученный HTTP-ответ без подмены его доступностью.
+
+        2xx подтверждает, что сервис ответил успешно. Для остальных
+        статусов HTTP-ответ получен, но доступность продукта не
+        подтверждена: 3xx — редирект, 401 — нужна авторизация, 403 —
+        отказ сервера (не доказательство сетевой блокировки), 404 —
+        ресурс не найден, 5xx — ошибка сервера. Поле expected_statuses
+        лишь отмечает ожидаемость статуса и не делает его доступностью.
+        """
+        group = cls._status_group(status_code)
+        expected_note = (
+            " (статус ожидаем по конфигурации)"
+            if status_code in expected_statuses
+            else ""
+        )
+
+        if group == "2xx":
+            availability = cls.AVAILABILITY_AVAILABLE
+            confirmed = True
+            explanation = f"Доступен (HTTP {status_code})"
+            evidence = (
+                f"Получен HTTP {status_code} — сервис ответил успешным "
+                f"статусом{expected_note}"
+            )
+        elif group == "3xx":
+            availability = cls.AVAILABILITY_REDIRECT
+            confirmed = False
+            explanation = (
+                f"Редирект (HTTP {status_code}) — ответ получен, "
+                "доступность не подтверждена"
+            )
+            evidence = (
+                f"Получен HTTP {status_code} — редирект, доступность "
+                f"сервиса не подтверждена{expected_note}"
+            )
+        elif group == "401":
+            availability = cls.AVAILABILITY_AUTH_REQUIRED
+            confirmed = False
+            explanation = (
+                "Требуется авторизация (HTTP 401) — сервер ответил, "
+                "но доступ без входа не подтверждён"
+            )
+            evidence = (
+                "Получен HTTP 401 — сервис доступен по сети, но для "
+                f"доступа нужна авторизация{expected_note}"
+            )
+        elif group == "403":
+            availability = cls.AVAILABILITY_ACCESS_DENIED
+            confirmed = False
+            explanation = (
+                "Доступ запрещён сервисом (HTTP 403) — ответ получен; "
+                "это не доказывает сетевую блокировку"
+            )
+            evidence = (
+                "Получен HTTP 403 — сервер отказал в доступе; ответ "
+                f"сервера сам по себе не доказывает сетевую блокировку{expected_note}"
+            )
+        elif group == "404":
+            availability = cls.AVAILABILITY_NOT_FOUND
+            confirmed = False
+            explanation = (
+                "Ресурс не найден (HTTP 404) — сервер ответил, "
+                "доступность сервиса не подтверждена"
+            )
+            evidence = (
+                "Получен HTTP 404 — сервер ответил, но запрошенный "
+                f"ресурс/путь не найден{expected_note}"
+            )
+        elif group == "5xx":
+            availability = cls.AVAILABILITY_SERVER_ERROR
+            confirmed = False
+            explanation = (
+                f"Ошибка сервера (HTTP {status_code}) — HTTP-ответ "
+                "получен, сервис вернул ошибку"
+            )
+            evidence = (
+                f"Получен HTTP {status_code} — сервер вернул ошибку; "
+                f"это ответ сервера, а не сетевая блокировка{expected_note}"
+            )
+        elif group == "4xx":
+            availability = cls.AVAILABILITY_HTTP_ERROR
+            confirmed = False
+            explanation = (
+                f"HTTP {status_code} — ответ получен, доступность "
+                "не подтверждена"
+            )
+            evidence = (
+                f"Получен HTTP {status_code} — ответ получен, но "
+                f"доступность сервиса не подтверждена{expected_note}"
+            )
+        else:
+            availability = cls.AVAILABILITY_HTTP_ERROR
+            confirmed = False
+            explanation = f"HTTP {status_code} — нестандартный ответ сервера"
+            evidence = (
+                f"Получен HTTP {status_code} — нестандартный статус, "
+                f"доступность не подтверждена{expected_note}"
+            )
+
+        return {
+            "status_group": group,
+            "availability": availability,
+            "availability_confirmed": confirmed,
+            "expected_status_match": status_code in expected_statuses,
+            "explanation": explanation,
+            "evidence": evidence,
+        }
+
     def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        """Проверяет сервис и разделяет сеть, HTTP-ответ и доступность.
+
+        success/http_response_received означают только то, что получен
+        HTTP-ответ. Тайм-аут или ошибка соединения дают success=False,
+        status_code=0 и http_response_received=False. Поле unlocked
+        оставлено для совместимости и равно availability_confirmed:
+        доступность подтверждает только успешный 2xx-ответ.
+        """
         try:
             service = validate_service_entry(service_cfg)
         except ServiceConfigError as exc:
@@ -796,7 +984,15 @@ class Checker:
                 "unlocked": False,
                 "status_code": 0,
                 "latency_ms": None,
+                "connection": self.CONNECTION_NOT_CHECKED,
+                "connection_ok": False,
+                "http_response_received": False,
+                "status_group": None,
+                "availability": self.AVAILABILITY_INVALID_CONFIG,
+                "availability_confirmed": False,
+                "expected_status_match": False,
                 "explanation": message,
+                "evidence": "Проверка не выполнялась: запись сервиса некорректна",
                 "error": message,
                 "raw_error": f"ServiceConfigError: {exc}",
             }
@@ -818,29 +1014,15 @@ class Checker:
             )
             latency = self._latency_ms(start_time)
             status_code = response.status_code
-
-            # 401/403 важнее expected_statuses: для Claude/Gemini 403 уже
-            # перечислен в конфиге, но это блокировка, а не доступность.
-            if status_code == 401:
-                explanation = "Доступен (auth) — требуется авторизация"
-                is_unlocked = True
-            elif status_code == 403:
-                explanation = "Заблокирован / Ограничен (403)"
-                is_unlocked = False
-            elif 200 <= status_code < 300:
-                explanation = "Доступен (OK)"
-                is_unlocked = True
-            elif status_code in expected_statuses:
-                explanation = f"Доступен (HTTP {status_code})"
-                is_unlocked = True
-            else:
-                explanation = f"Необычный HTTP статус: {status_code}"
-                is_unlocked = False
+            classification = self._classify_http_response(
+                status_code, expected_statuses
+            )
 
             logger.debug(
-                "Сервис %s: HTTP %s через %s (%s мс)",
+                "Сервис %s: HTTP %s (%s) через %s (%s мс)",
                 service["id"],
                 status_code,
+                classification["availability"],
                 self._route_label(),
                 latency,
             )
@@ -848,16 +1030,25 @@ class Checker:
                 "id": service["id"],
                 "name": service["name"],
                 "success": True,
-                "unlocked": is_unlocked,
+                "unlocked": classification["availability_confirmed"],
                 "status_code": status_code,
                 "latency_ms": latency,
-                "explanation": explanation,
+                "connection": self.CONNECTION_OK,
+                "connection_ok": True,
+                "http_response_received": True,
+                "status_group": classification["status_group"],
+                "availability": classification["availability"],
+                "availability_confirmed": classification["availability_confirmed"],
+                "expected_status_match": classification["expected_status_match"],
+                "explanation": classification["explanation"],
+                "evidence": classification["evidence"],
                 "error": None,
                 "raw_error": None,
             }
         except requests.RequestException as e:
             latency = self._latency_ms(start_time)
             message = self._friendly_connection_error(e)
+            connection = self._classify_connection_error(e)
             return {
                 "id": service["id"],
                 "name": service["name"],
@@ -865,7 +1056,15 @@ class Checker:
                 "unlocked": False,
                 "status_code": 0,
                 "latency_ms": latency,
+                "connection": connection,
+                "connection_ok": False,
+                "http_response_received": False,
+                "status_group": None,
+                "availability": self._availability_for_connection(connection),
+                "availability_confirmed": False,
+                "expected_status_match": False,
                 "explanation": message,
+                "evidence": f"HTTP-ответ не получен: {message}",
                 "error": message,
                 "raw_error": self._raw_error(e),
             }
@@ -880,7 +1079,15 @@ class Checker:
                 "unlocked": False,
                 "status_code": 0,
                 "latency_ms": latency,
+                "connection": self.CONNECTION_NOT_CHECKED,
+                "connection_ok": False,
+                "http_response_received": False,
+                "status_group": None,
+                "availability": self.AVAILABILITY_INTERNAL_ERROR,
+                "availability_confirmed": False,
+                "expected_status_match": False,
                 "explanation": message,
+                "evidence": "Внутренняя ошибка проверки — HTTP-ответ не разобран",
                 "error": message,
                 "raw_error": self._raw_error(e),
             }

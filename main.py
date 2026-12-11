@@ -126,17 +126,37 @@ class Api:
             )
 
         service_failures: List[tuple[str, str]] = []
-        blocked_services: List[str] = []
+        unconfirmed_services: List[str] = []
         for item in results:
-            if item.get("badge") != "badge-danger":
-                continue
             name = str(item.get("name") or item.get("id") or "Сервис")
-            if item.get("code"):
-                blocked_services.append(name)
-            else:
+            availability = item.get("availability")
+            responded = item.get("http_response_received")
+
+            # Нет HTTP-ответа: это слой сети/соединения, а не статус сервиса.
+            if responded is False or availability in (
+                Checker.AVAILABILITY_TIMEOUT,
+                Checker.AVAILABILITY_CONNECTION_ERROR,
+                Checker.AVAILABILITY_REQUEST_ERROR,
+                Checker.AVAILABILITY_INVALID_CONFIG,
+                Checker.AVAILABILITY_INTERNAL_ERROR,
+            ):
                 service_failures.append(
-                    (name, str(item.get("error") or "ошибка соединения"))
+                    (
+                        name,
+                        str(
+                            item.get("error")
+                            or item.get("reason")
+                            or "ошибка соединения"
+                        ),
+                    )
                 )
+            elif availability and availability != Checker.AVAILABILITY_AVAILABLE:
+                # HTTP-ответ получен, но доступность сервиса не подтверждена.
+                status_text = str(
+                    item.get("status")
+                    or f"HTTP {item.get('code') or '—'}"
+                )
+                unconfirmed_services.append(f"{name}: {status_text}")
 
         if service_failures:
             total_services = len(results)
@@ -160,11 +180,12 @@ class Api:
                 text = f"Сервисы: {', '.join(failed_names)} — {reason}"
             errors.append({"kind": "services", "text": text})
 
-        if blocked_services:
+        if unconfirmed_services:
             warnings.append(
                 {
                     "kind": "services",
-                    "text": "Заблокированы: " + ", ".join(blocked_services),
+                    "text": "HTTP-ответ получен, но доступность не подтверждена: "
+                    + ", ".join(unconfirmed_services),
                 }
             )
 
@@ -529,14 +550,35 @@ class Api:
 
             if res.get("success"):
                 code = res.get("status_code")
-                unlocked = bool(res.get("unlocked"))
+                availability = res.get("availability")
+                unlocked = bool(
+                    res.get("availability_confirmed", res.get("unlocked"))
+                )
 
-                if code == 401:
-                    status_str = "Доступен (auth)"
+                # 2xx — единственный статус, подтверждающий доступность.
+                # Остальные ответы показываем отдельно, не выдавая их за
+                # успешный доступ и не называя 403 сетевой блокировкой.
+                if availability == Checker.AVAILABILITY_AVAILABLE:
+                    status_str = "Доступен"
+                    badge = "badge-success"
+                elif availability == Checker.AVAILABILITY_REDIRECT:
+                    status_str = f"Редирект (HTTP {code})"
                     badge = "badge-warning"
-                elif code == 403:
-                    status_str = "Заблокирован / Ограничен"
+                elif availability == Checker.AVAILABILITY_AUTH_REQUIRED:
+                    status_str = "Требуется авторизация (401)"
+                    badge = "badge-warning"
+                elif availability == Checker.AVAILABILITY_ACCESS_DENIED:
+                    status_str = "Доступ запрещён сервисом (403)"
+                    badge = "badge-warning"
+                elif availability == Checker.AVAILABILITY_NOT_FOUND:
+                    status_str = "Ресурс не найден (404)"
+                    badge = "badge-warning"
+                elif availability == Checker.AVAILABILITY_SERVER_ERROR:
+                    status_str = f"Ошибка сервера (HTTP {code})"
                     badge = "badge-danger"
+                elif availability == Checker.AVAILABILITY_HTTP_ERROR:
+                    status_str = f"HTTP {code}"
+                    badge = "badge-warning"
                 elif code in (200, 204) or unlocked:
                     status_str = "Доступен"
                     badge = "badge-success"
@@ -555,17 +597,39 @@ class Api:
                     "code": code if code is not None else 0,
                     "latency": res.get("latency_ms"),
                     "reason": res.get("explanation"),
+                    "availability": availability,
+                    "connection": res.get("connection"),
+                    "http_response_received": True,
+                    "availability_confirmed": unlocked,
                     "unlocked": unlocked,
                 }
+
+            availability = res.get("availability")
+            if availability == Checker.AVAILABILITY_TIMEOUT:
+                status_str = "Тайм-аут"
+            elif availability == Checker.AVAILABILITY_CONNECTION_ERROR:
+                status_str = "Ошибка соединения"
+            elif availability == Checker.AVAILABILITY_REQUEST_ERROR:
+                status_str = "Ошибка запроса"
+            elif availability == Checker.AVAILABILITY_INVALID_CONFIG:
+                status_str = "Некорректная запись сервиса"
+            elif availability == Checker.AVAILABILITY_INTERNAL_ERROR:
+                status_str = "Внутренняя ошибка"
+            else:
+                status_str = "Ошибка соединения"
 
             return {
                 "id": res.get("id"),
                 "name": res.get("name"),
-                "status": "Ошибка соединения",
+                "status": status_str,
                 "badge": "badge-danger",
                 "code": 0,
                 "latency": res.get("latency_ms"),
                 "error": res.get("error") or res.get("explanation") or "Ошибка соединения",
+                "availability": availability,
+                "connection": res.get("connection") or Checker.CONNECTION_ERROR,
+                "http_response_received": False,
+                "availability_confirmed": False,
                 "unlocked": False,
             }
 
@@ -587,6 +651,15 @@ class Api:
                             "unlocked": False,
                             "status_code": 0,
                             "latency_ms": None,
+                            "connection": Checker.CONNECTION_NOT_CHECKED,
+                            "connection_ok": False,
+                            "http_response_received": False,
+                            "status_group": None,
+                            "availability": Checker.AVAILABILITY_INTERNAL_ERROR,
+                            "availability_confirmed": False,
+                            "expected_status_match": False,
+                            "explanation": "Внутренняя ошибка проверки — подробности в логе",
+                            "evidence": "Необработанная ошибка проверки сервиса",
                             "error": "Внутренняя ошибка проверки — подробности в логе",
                             "raw_error": f"{type(e).__name__}: {e}",
                         }
