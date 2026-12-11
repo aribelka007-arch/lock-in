@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import math
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -7,7 +8,12 @@ from urllib.parse import urlparse
 
 import requests
 
-from config import config
+from config import (
+    ServiceConfigError,
+    config,
+    validate_service_entry,
+    validated_services,
+)
 from proxy_port import format_proxy_label, format_proxy_url
 
 
@@ -386,6 +392,45 @@ class Checker:
     def _raw_error(exc: Exception) -> str:
         return f"{type(exc).__name__}: {exc}"
 
+    @staticmethod
+    def _as_text(value: Any) -> str:
+        """Скаляр из внешнего JSON как строка.
+
+        Словари, списки и прочие неожиданные вложенные значения не должны
+        приводить к TypeError/AttributeError: для них возвращается пустая
+        строка, а вызывающий код подставляет значение по умолчанию.
+        """
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, float):
+            return str(value) if math.isfinite(value) else ""
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        return ""
+
+    @staticmethod
+    def _latency_ms(started: float) -> int:
+        """Задержка в миллисекундах по монотонным часам.
+
+        time.monotonic() не зависит от перевода системных часов, поэтому
+        сдвиг времени не даёт отрицательную или скачкообразную задержку.
+        Если значение всё же оказалось отрицательным или нечисловым,
+        возвращаем 0 вместо некорректного замера.
+        """
+        if isinstance(started, bool) or not isinstance(started, (int, float)):
+            return 0
+        try:
+            elapsed = time.monotonic() - started
+            if (
+                not isinstance(elapsed, (int, float))
+                or not math.isfinite(elapsed)
+                or elapsed < 0
+            ):
+                return 0
+            return round(elapsed * 1000)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+
     def _dns_timeout(self, short: bool = False):
         base = max(2, int(getattr(config, "TIMEOUT", 10) or 10))
         if short:
@@ -403,7 +448,7 @@ class Checker:
         proxies=None — запрос идёт напрямую (системный DNS).
         Иначе — через прокси, то есть имя резолвит уже сам прокси.
         """
-        start_time = time.time()
+        start_time = time.monotonic()
         try:
             response = self._request(
                 "GET",
@@ -412,13 +457,13 @@ class Checker:
                 timeout=self._dns_timeout(short=proxies is None),
                 headers={"User-Agent": "LOCK.IN/1.0"},
             )
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
         except requests.RequestException as e:
             return {
                 "ok": False,
                 "resolver": None,
                 "resolver_geo": None,
-                "latency_ms": round((time.time() - start_time) * 1000),
+                "latency_ms": self._latency_ms(start_time),
                 "error": self._friendly_connection_error(e),
                 "raw_error": self._raw_error(e),
             }
@@ -427,7 +472,7 @@ class Checker:
                 "ok": False,
                 "resolver": None,
                 "resolver_geo": None,
-                "latency_ms": round((time.time() - start_time) * 1000),
+                "latency_ms": self._latency_ms(start_time),
                 "error": "Не удалось выполнить DNS-запрос",
                 "raw_error": self._raw_error(e),
             }
@@ -446,8 +491,12 @@ class Checker:
             payload = response.json()
         except ValueError:
             payload = None
+        # Внешний сервис может вернуть не словарь или вложить в dns список/
+        # строку — это не должно давать AttributeError/TypeError.
         dns_data = payload.get("dns") if isinstance(payload, dict) else None
-        resolver = str((dns_data or {}).get("ip") or "").strip()
+        if not isinstance(dns_data, dict):
+            dns_data = {}
+        resolver = self._as_text(dns_data.get("ip"))
         if not resolver:
             return {
                 "ok": False,
@@ -458,7 +507,7 @@ class Checker:
                 "raw_error": "unexpected JSON payload",
             }
 
-        geo = str(((dns_data or {}).get("geo") or "")).strip() or None
+        geo = self._as_text(dns_data.get("geo")) or None
         return {
             "ok": True,
             "resolver": resolver,
@@ -649,7 +698,7 @@ class Checker:
 
     def get_ip_info(self) -> Dict[str, Any]:
         proxies = self._get_proxies()
-        start_time = time.time()
+        start_time = time.monotonic()
 
         try:
             response = self._request(
@@ -659,24 +708,46 @@ class Checker:
                 timeout=self._timeout(),
                 headers={"User-Agent": "ClashUnlockTester/1.0"},
             )
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
 
             if response.status_code == 200:
-                data = response.json()
+                try:
+                    data = response.json()
+                except ValueError:
+                    return {
+                        "success": False,
+                        "error": "ipinfo.io вернул некорректный JSON",
+                        "raw_error": "ValueError: invalid JSON payload",
+                        "latency_ms": latency,
+                    }
+                if not isinstance(data, dict):
+                    return {
+                        "success": False,
+                        "error": "ipinfo.io вернул неожиданный формат ответа",
+                        "raw_error": (
+                            f"unexpected JSON payload: {type(data).__name__}"
+                        ),
+                        "latency_ms": latency,
+                    }
+
+                fields = {
+                    key: self._as_text(data.get(key)) or "N/A"
+                    for key in ("ip", "city", "region", "country", "org", "loc")
+                }
                 logger.debug(
                     "IP получен через %s: %s (%s мс)",
                     self._route_label(),
-                    data.get("ip", "N/A"),
+                    fields["ip"],
                     latency,
                 )
                 return {
                     "success": True,
-                    "ip": data.get("ip", "N/A"),
-                    "city": data.get("city", "N/A"),
-                    "region": data.get("region", "N/A"),
-                    "country": data.get("country", "N/A"),
-                    "org": data.get("org", "N/A"),
-                    "loc": data.get("loc", "N/A"),
+                    "ip": fields["ip"],
+                    "city": fields["city"],
+                    "region": fields["region"],
+                    "country": fields["country"],
+                    "org": fields["org"],
+                    "loc": fields["loc"],
                     "latency_ms": latency,
                     "error": None,
                     "raw_error": None,
@@ -689,7 +760,7 @@ class Checker:
                 "latency_ms": latency,
             }
         except requests.RequestException as e:
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
             return {
                 "success": False,
                 "error": self._friendly_connection_error(e),
@@ -698,7 +769,7 @@ class Checker:
             }
         except Exception as e:
             logger.exception("Не удалось получить IP")
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
             return {
                 "success": False,
                 "error": "Внутренняя ошибка при получении IP — подробности в логе",
@@ -707,12 +778,35 @@ class Checker:
             }
 
     def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
-        proxies = self._get_proxies()
-        url = service_cfg["url"]
-        method = service_cfg.get("method", "GET")
-        expected_statuses = service_cfg.get("expected_statuses", [200])
+        try:
+            service = validate_service_entry(service_cfg)
+        except ServiceConfigError as exc:
+            logger.warning("Запись сервиса пропущена: %s", exc)
+            safe_id = service_cfg.get("id") if isinstance(service_cfg, dict) else None
+            safe_name = service_cfg.get("name") if isinstance(service_cfg, dict) else None
+            if not isinstance(safe_id, str) or not safe_id.strip():
+                safe_id = None
+            if not isinstance(safe_name, str) or not safe_name.strip():
+                safe_name = safe_id
+            message = f"Некорректная запись сервиса: {exc}"
+            return {
+                "id": safe_id,
+                "name": safe_name,
+                "success": False,
+                "unlocked": False,
+                "status_code": 0,
+                "latency_ms": None,
+                "explanation": message,
+                "error": message,
+                "raw_error": f"ServiceConfigError: {exc}",
+            }
 
-        start_time = time.time()
+        proxies = self._get_proxies()
+        url = service["url"]
+        method = service["method"]
+        expected_statuses = service["expected_statuses"]
+
+        start_time = time.monotonic()
         try:
             response = self._request(
                 method,
@@ -722,7 +816,7 @@ class Checker:
                 headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
                 allow_redirects=True,
             )
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
             status_code = response.status_code
 
             # 401/403 важнее expected_statuses: для Claude/Gemini 403 уже
@@ -745,14 +839,14 @@ class Checker:
 
             logger.debug(
                 "Сервис %s: HTTP %s через %s (%s мс)",
-                service_cfg["id"],
+                service["id"],
                 status_code,
                 self._route_label(),
                 latency,
             )
             return {
-                "id": service_cfg["id"],
-                "name": service_cfg["name"],
+                "id": service["id"],
+                "name": service["name"],
                 "success": True,
                 "unlocked": is_unlocked,
                 "status_code": status_code,
@@ -762,11 +856,11 @@ class Checker:
                 "raw_error": None,
             }
         except requests.RequestException as e:
-            latency = round((time.time() - start_time) * 1000)
+            latency = self._latency_ms(start_time)
             message = self._friendly_connection_error(e)
             return {
-                "id": service_cfg["id"],
-                "name": service_cfg["name"],
+                "id": service["id"],
+                "name": service["name"],
                 "success": False,
                 "unlocked": False,
                 "status_code": 0,
@@ -776,12 +870,12 @@ class Checker:
                 "raw_error": self._raw_error(e),
             }
         except Exception as e:
-            logger.exception("Сервис %s: внутренняя ошибка проверки", service_cfg.get("id"))
-            latency = round((time.time() - start_time) * 1000)
+            logger.exception("Сервис %s: внутренняя ошибка проверки", service["id"])
+            latency = self._latency_ms(start_time)
             message = "Внутренняя ошибка проверки — подробности в логе"
             return {
-                "id": service_cfg["id"],
-                "name": service_cfg["name"],
+                "id": service["id"],
+                "name": service["name"],
                 "success": False,
                 "unlocked": False,
                 "status_code": 0,
@@ -792,4 +886,7 @@ class Checker:
             }
 
     def check_all_services(self) -> List[Dict[str, Any]]:
-        return [self.check_service(service_cfg) for service_cfg in config.SERVICES]
+        return [
+            self.check_service(service_cfg)
+            for service_cfg in validated_services(config.SERVICES)
+        ]

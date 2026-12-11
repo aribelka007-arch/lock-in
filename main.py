@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 import webview
 
 from checker import Checker
-from config import APP_VERSION, config
+from config import APP_VERSION, config, validated_services
 from proxy_port import detect_open_proxy_port, proxy_target, resolve_proxy_port
 
 
@@ -510,7 +510,8 @@ class Api:
             run_id=run_token,
         )
 
-        services = list(config.SERVICES)
+        # Битая запись SERVICES не должна ронять проверку остальных сервисов.
+        services = validated_services(config.SERVICES)
         total = len(services)
         results_by_id = {}
         completed = 0

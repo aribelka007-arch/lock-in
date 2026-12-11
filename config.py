@@ -1,7 +1,10 @@
 import logging
 import os
 import re
+from urllib.parse import urlparse
 
+
+logger = logging.getLogger("lockin.config")
 
 # Версия приложения видна в отчёте диагностики и в логе.
 _APP_VERSION = "1.2"
@@ -137,6 +140,85 @@ def _env_ports(name: str, default: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(ports) or tuple(default)
 
 
+class ServiceConfigError(ValueError):
+    """Запись SERVICES заполнена некорректно."""
+
+
+def validate_service_entry(entry: object) -> dict:
+    """Проверяет одну запись SERVICES и возвращает нормализованную копию.
+
+    Обязательные поля: id, name, url (только http/https с непустым хостом).
+    Необязательные method (по умолчанию GET) и expected_statuses (по
+    умолчанию [200]) тоже проверяются по типу: так checker не получит
+    KeyError/TypeError на неполной записи. Некорректную запись вызывающий
+    код пропускает, не роняя проверку остальных сервисов.
+    """
+    if not isinstance(entry, dict):
+        raise ServiceConfigError(
+            f"запись должна быть словарём, получено {type(entry).__name__}"
+        )
+
+    service_id = entry.get("id")
+    if not isinstance(service_id, str) or not service_id.strip():
+        raise ServiceConfigError("поле id должно быть непустой строкой")
+
+    name = entry.get("name")
+    if not isinstance(name, str) or not name.strip():
+        raise ServiceConfigError("поле name должно быть непустой строкой")
+
+    raw_url = entry.get("url")
+    if not isinstance(raw_url, str):
+        raise ServiceConfigError("поле url должно быть строкой")
+    url = raw_url.strip()
+    if not url or re.search(r"\s", url):
+        raise ServiceConfigError("поле url пустое или содержит пробелы")
+    try:
+        parsed = urlparse(url)
+        # Обращение к port/hostname заодно проверяет корректность хоста и
+        # порта (например, https://example.com:abc не должен проходить).
+        parsed.port
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ServiceConfigError(f"поле url не разбирается: {exc}") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not host:
+        raise ServiceConfigError(
+            "поле url должно быть абсолютным http/https-адресом с хостом"
+        )
+
+    raw_method = entry.get("method", "GET")
+    if not isinstance(raw_method, str) or not raw_method.strip():
+        raise ServiceConfigError("поле method должно быть непустой строкой")
+    method = raw_method.strip().upper()
+    if re.fullmatch(r"[A-Z]+", method) is None:
+        raise ServiceConfigError("поле method содержит недопустимые символы")
+
+    raw_statuses = entry.get("expected_statuses", [200])
+    if not isinstance(raw_statuses, (list, tuple)):
+        raise ServiceConfigError("поле expected_statuses должно быть списком")
+    expected_statuses: list[int] = []
+    for status in raw_statuses:
+        if isinstance(status, bool) or not isinstance(status, int):
+            raise ServiceConfigError(
+                "поле expected_statuses должно содержать только целые числа"
+            )
+        if status not in expected_statuses:
+            expected_statuses.append(status)
+    if not expected_statuses:
+        raise ServiceConfigError("поле expected_statuses не должно быть пустым")
+
+    normalized = dict(entry)
+    normalized.update(
+        {
+            "id": service_id.strip(),
+            "name": name.strip(),
+            "url": url,
+            "method": method,
+            "expected_statuses": expected_statuses,
+        }
+    )
+    return normalized
+
+
 class Config:
     APP_VERSION = _APP_VERSION
     DEFAULT_PROXY_PORT = _DEFAULT_PROXY_PORT
@@ -226,5 +308,41 @@ DEFAULT_PROXY_PORT_CANDIDATES = _DEFAULT_PROXY_PORT_CANDIDATES
 
 config = Config()
 
+
+def validated_services(services: object = None) -> list[dict]:
+    """Возвращает только корректные записи SERVICES, пропуская битые.
+
+    Одна неполная или некорректная запись не должна ронять проверку
+    остальных сервисов: такая запись логируется и отбрасывается. Повтор
+    id тоже пропускается, чтобы результаты в интерфейсе не перезаписывали
+    друг друга.
+    """
+    source = config.SERVICES if services is None else services
+    if not isinstance(source, (list, tuple)):
+        logger.error(
+            "SERVICES должен быть списком, получено %s — проверка сервисов пропущена",
+            type(source).__name__,
+        )
+        return []
+
+    valid: list[dict] = []
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(source):
+        try:
+            normalized = validate_service_entry(entry)
+        except ServiceConfigError as exc:
+            logger.warning("Запись SERVICES[%s] пропущена: %s", index, exc)
+            continue
+        service_id = normalized["id"]
+        if service_id in seen_ids:
+            logger.warning(
+                "Запись SERVICES[%s] пропущена: повтор id %r", index, service_id
+            )
+            continue
+        seen_ids.add(service_id)
+        valid.append(normalized)
+    return valid
+
+
 if config.PROXY_PORT_ERROR:
-    logging.getLogger("lockin.config").error(config.PROXY_PORT_ERROR)
+    logger.error(config.PROXY_PORT_ERROR)
