@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import webview
 
-from checker import Checker
+from checker import Checker, normalize_region
 from config import APP_VERSION, config, validated_services
 from proxy_port import detect_open_proxy_port, proxy_target, resolve_proxy_port
 
@@ -456,12 +456,21 @@ class Api:
 
         ip_raw = checker.get_ip_info()
         if ip_raw.get("success"):
+            # Регион нормализуется отдельно: пустые/некорректные поля не должны
+            # превращаться в ложные «N/A» или ломать карточку IP.
+            region_info = normalize_region(ip_raw)
             ip_info = {
                 "success": True,
-                "ip": ip_raw.get("ip"),
-                "city": ip_raw.get("city"),
-                "country": ip_raw.get("country"),
-                "asn": ip_raw.get("org"),
+                "ip": region_info["ip"] or ip_raw.get("ip"),
+                "city": region_info["city"],
+                "region": region_info["region"],
+                "country": region_info["country"],
+                "asn": (
+                    ip_raw.get("org")
+                    if region_info["provider"]
+                    else None
+                ),
+                "provider": region_info["provider"],
                 "latency": ip_raw.get("latency_ms"),
             }
         else:

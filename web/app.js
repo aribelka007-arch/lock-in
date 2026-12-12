@@ -178,8 +178,10 @@ onReady(() => {
                         success: true,
                         ip: '185.220.101.5',
                         country: 'DE',
+                        region: 'Hesse',
                         city: 'Frankfurt',
                         asn: 'AS208395 BitLaunch',
+                        provider: { asn: 'AS208395', name: 'BitLaunch' },
                         latency: 142
                     },
                     dns_info: {
@@ -655,9 +657,9 @@ onReady(() => {
         }
 
         setChipText(elements.valIp, info.ip || '—');
-        const locText = [info.city, info.country].filter(Boolean).join(', ');
+        const locText = [info.city, info.region, info.country].filter(Boolean).join(', ');
         setChipText(elements.valLoc, locText || '—');
-        setChipText(elements.valOrg, info.asn || info.org || '—');
+        setChipText(elements.valOrg, info.asn || info.provider?.name || info.org || '—');
         setChipText(elements.valLat, info.latency ? `${info.latency} мс` : '—');
     }
 

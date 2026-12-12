@@ -1,6 +1,8 @@
+from collections.abc import Mapping
 import ipaddress
 import logging
 import math
+import re
 import threading
 import time
 from typing import Any, Dict, List, Optional
@@ -18,6 +20,201 @@ from proxy_port import format_proxy_label, format_proxy_url
 
 
 logger = logging.getLogger("lockin.checker")
+
+
+# Значения, которыми ipinfo.io и подобные сервисы обозначают отсутствие данных.
+# Внимание: одиночные «NA» (Намибия) и «None» (город в Италии) сюда не входят —
+# это реальные значения, а не маркеры отсутствия данных.
+_UNKNOWN_REGION_VALUES = {
+    "",
+    "-",
+    "—",
+    "n/a",
+    "null",
+    "unknown",
+    "нет данных",
+}
+
+
+def _region_text(value: Any) -> Optional[str]:
+    """Приводит поле региона к строке, отбрасывая пустые и «неизвестные» значения."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (Mapping, list, tuple, set)):
+        return None
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in _UNKNOWN_REGION_VALUES:
+        return None
+    return text
+
+
+def parse_provider(value: Any) -> Optional[Dict[str, Optional[str]]]:
+    """Разбирает провайдера из строки вида «AS15169 Google LLC».
+
+    Возвращает словарь ``{"asn": ..., "name": ...}``; любая из частей может
+    быть ``None``. Пустые и некорректные значения дают ``None`` без исключений.
+    """
+    text = _region_text(value) if isinstance(value, str) else None
+    if not text:
+        return None
+    match = re.match(r"^(AS\d+)\s*(.*)$", text, re.IGNORECASE)
+    if match:
+        name = match.group(2).strip()
+        return {"asn": match.group(1).upper(), "name": name or None}
+    return {"asn": None, "name": text}
+
+
+def _region_provider(value: Any) -> Optional[Dict[str, Optional[str]]]:
+    """Провайдер из сырой строки ipinfo или из уже нормализованного словаря."""
+    if isinstance(value, Mapping):
+        asn = _region_text(value.get("asn"))
+        name = _region_text(value.get("name"))
+        if not asn and not name:
+            return None
+        return {"asn": asn, "name": name}
+    return parse_provider(value)
+
+
+def normalize_region(data: Any) -> Dict[str, Any]:
+    """Нормализует ответ ipinfo.io в сведения о регионе маршрута.
+
+    Функция не ходит в сеть и не бросает исключений: неполные, пустые и
+    некорректные ответы дают поля ``None`` и список ``missing``. Это позволяет
+    показывать регион честно, не падая на неожиданном JSON.
+
+    Нормализация идемпотентна: результат можно передать повторно — провайдер
+    читается и из ключа ``org`` (сырой ipinfo), и из ключа ``provider``
+    (нормализованный результат).
+    """
+    empty = {
+        "ip": None,
+        "country": None,
+        "region": None,
+        "city": None,
+        "provider": None,
+        "complete": False,
+        "missing": ["country", "region", "city", "provider"],
+    }
+    if not isinstance(data, Mapping):
+        return empty
+
+    country = _region_text(data.get("country"))
+    if country and len(country) == 2 and country.isalpha():
+        country = country.upper()
+
+    provider = _region_provider(data.get("org"))
+    if provider is None:
+        provider = _region_provider(data.get("provider"))
+
+    result = {
+        "ip": _region_text(data.get("ip")),
+        "country": country,
+        "region": _region_text(data.get("region")),
+        "city": _region_text(data.get("city")),
+        "provider": provider,
+    }
+    missing = [
+        key
+        for key in ("country", "region", "city", "provider")
+        if not result[key]
+    ]
+    result["missing"] = missing
+    result["complete"] = not missing
+    return result
+
+
+def _provider_text(provider: Optional[Dict[str, Optional[str]]]) -> str:
+    """Короткое текстовое представление провайдера для отчёта."""
+    if not provider:
+        return "—"
+    parts = [provider.get("asn"), provider.get("name")]
+    text = " ".join(part for part in parts if part)
+    return text or "—"
+
+
+def compare_regions(first: Any, second: Any) -> Dict[str, Any]:
+    """Сравнивает регион двух маршрутов/IP по данным ipinfo.io.
+
+    Итоговый ``status``:
+    * ``match`` — страна совпадает и нет известных расхождений города/региона;
+    * ``partial`` — страна та же, но город или регион отличаются;
+    * ``mismatch`` — страны различаются;
+    * ``unknown`` — данных не хватает для сравнения.
+
+    Отсутствующие поля не считаются расхождением: соответствующее сравнение
+    получает ``None``, а не ложное «не совпадает».
+
+    Страны сравниваются текстом (ожидается ISO 3166 alpha-2 от ipinfo.io):
+    длинные названия вроде «Germany» и код «DE» считаются разными, потому что
+    без справочника их сопоставление было бы догадкой.
+    """
+    left = normalize_region(first)
+    right = normalize_region(second)
+
+    def same(field: str) -> Optional[bool]:
+        a, b = left[field], right[field]
+        if not a or not b:
+            return None
+        if field == "provider":
+            if a.get("asn") and b.get("asn"):
+                return a["asn"] == b["asn"]
+            return (a.get("name") or "").casefold() == (
+                b.get("name") or ""
+            ).casefold()
+        return a.casefold() == b.casefold()
+
+    same_country = same("country")
+    same_region = same("region")
+    same_city = same("city")
+    same_provider = same("provider")
+
+    if same_country is False:
+        status = "mismatch"
+        summary = f"Регион не совпадает: {left['country']} → {right['country']}"
+    elif same_country is None:
+        status = "unknown"
+        summary = "Недостаточно данных, чтобы сравнить регион маршрутов"
+    elif same_city is False or same_region is False:
+        status = "partial"
+        summary = "Страна совпадает, но город или регион отличаются"
+    else:
+        status = "match"
+        summary = "Регион маршрутов совпадает"
+
+    labels = {
+        "country": "Страна",
+        "region": "Регион",
+        "city": "Город",
+        "provider": "Провайдер",
+    }
+    differences: List[str] = []
+    for field in ("country", "region", "city", "provider"):
+        if left[field] is None or right[field] is None:
+            continue
+        if field == "provider":
+            if same_provider is not False:
+                continue
+            left_text = _provider_text(left[field])
+            right_text = _provider_text(right[field])
+        else:
+            if left[field].casefold() == right[field].casefold():
+                continue
+            left_text, right_text = left[field], right[field]
+        differences.append(f"{labels[field]}: {left_text} → {right_text}")
+
+    return {
+        "status": status,
+        "summary": summary,
+        "same_country": same_country,
+        "same_region": same_region,
+        "same_city": same_city,
+        "same_provider": same_provider,
+        "differences": differences,
+        "left": left,
+        "right": right,
+    }
 
 
 class Checker:
