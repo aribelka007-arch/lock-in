@@ -15,20 +15,25 @@ from checker import Checker
 
 
 class _FakeResponse:
-    """Минимальный HTTP-ответ: checker читает только status_code."""
+    """Минимальный HTTP-ответ: checker читает статус, заголовки и тело."""
 
-    def __init__(self, status_code):
+    def __init__(self, status_code, headers=None, content=b""):
         self.status_code = status_code
+        self.headers = headers or {}
+        self._content = content
 
 
-def _service(expected_statuses=None):
-    return {
+def _service(expected_statuses=None, fallback_urls=None):
+    service = {
         "id": "one",
         "name": "Service one",
         "url": "https://example.com/one",
         "method": "GET",
         "expected_statuses": expected_statuses or [200],
     }
+    if fallback_urls is not None:
+        service["fallback_urls"] = fallback_urls
+    return service
 
 
 class ServiceAvailabilityTests(unittest.TestCase):
@@ -97,6 +102,265 @@ class ServiceAvailabilityTests(unittest.TestCase):
         self.assertEqual(result["availability"], "access_denied")
         self.assertIn("не доказывает сетевую блокировку", result["evidence"])
         self.assertIn("не доказывает сетевую блокировку", result["explanation"])
+
+    def test_cloudflare_challenge_403_has_distinct_explanation(self):
+        response = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"<title>Just a moment...</title>",
+        )
+        with patch.object(self.checker, "_request", return_value=response):
+            result = self.checker.check_service(_service([200, 403]))
+
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertTrue(result["http_response_received"])
+        self.assertTrue(result["bot_challenge"])
+        self.assertIn("антибот-проверка", result["explanation"])
+        self.assertIn("не блокировка сети", result["explanation"])
+
+    def test_403_challenge_uses_fallback_url_to_confirm_availability(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        fallback = _FakeResponse(200, content=b"icon")
+        service = _service(
+            [200, 403], fallback_urls=["https://example.com/favicon.ico"]
+        )
+
+        with patch.object(
+            self.checker, "_request", side_effect=[primary, fallback]
+        ) as mocked:
+            result = self.checker.check_service(service)
+
+        self.assertTrue(result["success"], result)
+        self.assertTrue(result["http_response_received"], result)
+        self.assertEqual(result["availability"], "available")
+        self.assertTrue(result["availability_confirmed"], result)
+        self.assertTrue(result["unlocked"], result)
+        self.assertEqual(result["status_code"], 200)
+        self.assertEqual(result["primary_status_code"], 403)
+        self.assertEqual(result["fallback_url"], "https://example.com/favicon.ico")
+        self.assertTrue(result["bot_challenge"])
+        self.assertIn("резервный URL", result["explanation"])
+        self.assertIn("HTTP 403", result["evidence"])
+        self.assertEqual(mocked.call_count, 2)
+
+    def test_2xx_bot_challenge_is_not_confirmed_available(self):
+        response = _FakeResponse(
+            200,
+            headers={"cf-mitigated": "challenge"},
+            content=b"<title>Just a moment...</title>",
+        )
+
+        with patch.object(self.checker, "_request", return_value=response):
+            result = self.checker.check_service(_service([200]))
+
+        self.assertTrue(result["http_response_received"], result)
+        self.assertEqual(result["status_group"], "2xx")
+        self.assertEqual(result["availability"], "bot_challenge")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertFalse(result["unlocked"])
+        self.assertTrue(result["bot_challenge"])
+        self.assertIn("не подтверждена", result["explanation"])
+
+    def test_2xx_turnstile_widget_text_stays_available(self):
+        response = _FakeResponse(
+            200,
+            headers={},
+            content=b"<div>Verify you are human</div>",
+        )
+
+        with patch.object(self.checker, "_request", return_value=response):
+            result = self.checker.check_service(_service([200]))
+
+        self.assertEqual(result["availability"], "available")
+        self.assertTrue(result["availability_confirmed"])
+        self.assertFalse(result["bot_challenge"])
+
+    def test_2xx_challenge_title_without_header_is_not_confirmed(self):
+        response = _FakeResponse(
+            200,
+            headers={},
+            content=b"<title>Just a moment...</title>",
+        )
+
+        with patch.object(self.checker, "_request", return_value=response):
+            result = self.checker.check_service(_service([200]))
+
+        self.assertEqual(result["availability"], "bot_challenge")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertTrue(result["bot_challenge"])
+
+    def test_fallback_2xx_with_bot_body_does_not_confirm(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        fallback = _FakeResponse(
+            200,
+            headers={},
+            content=b"<title>Just a moment...</title>",
+        )
+        service = _service(
+            [200, 403], fallback_urls=["https://example.com/favicon.ico"]
+        )
+
+        with patch.object(
+            self.checker, "_request", side_effect=[primary, fallback]
+        ) as mocked:
+            result = self.checker.check_service(service)
+
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertEqual(result["status_code"], 403)
+        self.assertIsNone(result["fallback_url"])
+        self.assertEqual(mocked.call_count, 2)
+
+    def test_non_challenge_403_does_not_probe_fallback(self):
+        response = _FakeResponse(403, content=b"<h1>Forbidden</h1>")
+        service = _service([200, 403], fallback_urls=["https://example.com/favicon.ico"])
+
+        with patch.object(
+            self.checker, "_request", return_value=response
+        ) as mocked:
+            result = self.checker.check_service(service)
+
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertFalse(result["bot_challenge"])
+        self.assertIsNone(result["fallback_url"])
+        self.assertEqual(mocked.call_count, 1)
+
+    def test_fallback_is_not_probed_when_primary_is_available(self):
+        response = _FakeResponse(200, content=b"ok")
+        service = _service([200], fallback_urls=["https://example.com/favicon.ico"])
+
+        with patch.object(
+            self.checker, "_request", return_value=response
+        ) as mocked:
+            result = self.checker.check_service(service)
+
+        self.assertEqual(result["availability"], "available")
+        self.assertEqual(result["primary_status_code"], 200)
+        self.assertIsNone(result["fallback_url"])
+        self.assertEqual(mocked.call_count, 1)
+
+    def test_fallback_tries_next_url_when_first_is_not_available(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        first = _FakeResponse(403, content=b"Just a moment...")
+        second = _FakeResponse(200, content=b"User-agent: *")
+        service = _service(
+            [200, 403],
+            fallback_urls=[
+                "https://example.com/favicon.ico",
+                "https://example.com/robots.txt",
+            ],
+        )
+
+        with patch.object(
+            self.checker, "_request", side_effect=[primary, first, second]
+        ) as mocked:
+            result = self.checker.check_service(service)
+
+        self.assertEqual(result["availability"], "available")
+        self.assertTrue(result["availability_confirmed"], result)
+        self.assertEqual(result["fallback_url"], "https://example.com/robots.txt")
+        self.assertEqual(result["status_code"], 200)
+        self.assertEqual(result["primary_status_code"], 403)
+        self.assertEqual(mocked.call_count, 3)
+
+    def test_bot_challenge_is_detected_by_body_without_headers(self):
+        response = _FakeResponse(
+            403,
+            headers={},
+            content=b"<h1>Checking your browser</h1>",
+        )
+
+        self.assertTrue(self.checker._is_bot_challenge(response))
+
+    def test_plain_403_is_not_marked_as_bot_challenge(self):
+        response = _FakeResponse(403, headers={}, content=b"<h1>Forbidden</h1>")
+
+        self.assertFalse(self.checker._is_bot_challenge(response))
+
+    def test_failed_fallback_keeps_honest_403_result(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        fallback = _FakeResponse(503)
+        service = _service(
+            [200, 403], fallback_urls=["https://example.com/favicon.ico"]
+        )
+
+        with patch.object(self.checker, "_request", side_effect=[primary, fallback]):
+            result = self.checker.check_service(service)
+
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["status_code"], 403)
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertTrue(result["bot_challenge"])
+        self.assertIsNone(result["fallback_url"])
+
+    def test_fallback_request_error_does_not_become_connection_error(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        service = _service(
+            [200, 403], fallback_urls=["https://example.com/favicon.ico"]
+        )
+
+        with patch.object(
+            self.checker,
+            "_request",
+            side_effect=[
+                primary,
+                requests.exceptions.ReadTimeout("read timed out"),
+            ],
+        ):
+            result = self.checker.check_service(service)
+
+        self.assertTrue(result["success"], result)
+        self.assertTrue(result["http_response_received"])
+        self.assertEqual(result["connection"], "ok")
+        self.assertEqual(result["status_code"], 403)
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+
+    def test_unexpected_fallback_error_keeps_primary_403(self):
+        primary = _FakeResponse(
+            403,
+            headers={"cf-mitigated": "challenge"},
+            content=b"Just a moment...",
+        )
+        service = _service(
+            [200, 403], fallback_urls=["https://example.com/favicon.ico"]
+        )
+
+        with patch.object(
+            self.checker,
+            "_request",
+            side_effect=[primary, RuntimeError("boom")],
+        ):
+            result = self.checker.check_service(service)
+
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["status_code"], 403)
+        self.assertEqual(result["availability"], "access_denied")
+        self.assertFalse(result["availability_confirmed"])
+        self.assertTrue(result["bot_challenge"])
 
     def test_timeouts_have_no_http_response(self):
         exceptions = (

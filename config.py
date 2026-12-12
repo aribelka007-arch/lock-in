@@ -144,14 +144,41 @@ class ServiceConfigError(ValueError):
     """Запись SERVICES заполнена некорректно."""
 
 
+def _validate_service_url(value: object, field: str) -> str:
+    """Проверяет абсолютный http/https URL записи SERVICES."""
+    if not isinstance(value, str):
+        raise ServiceConfigError(f"поле {field} должно быть строкой")
+    url = value.strip()
+    if not url or re.search(r"\s", url):
+        raise ServiceConfigError(f"поле {field} пустое или содержит пробелы")
+    try:
+        parsed = urlparse(url)
+        # Обращение к port/hostname заодно проверяет корректность хоста и
+        # порта (например, https://example.com:abc не должен проходить).
+        parsed.port
+        host = parsed.hostname
+    except ValueError as exc:
+        raise ServiceConfigError(f"поле {field} не разбирается: {exc}") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not host:
+        raise ServiceConfigError(
+            f"поле {field} должно быть абсолютным http/https-адресом с хостом"
+        )
+    return url
+
+
 def validate_service_entry(entry: object) -> dict:
     """Проверяет одну запись SERVICES и возвращает нормализованную копию.
 
     Обязательные поля: id, name, url (только http/https с непустым хостом).
-    Необязательные method (по умолчанию GET) и expected_statuses (по
-    умолчанию [200]) тоже проверяются по типу: так checker не получит
-    KeyError/TypeError на неполной записи. Некорректную запись вызывающий
-    код пропускает, не роняя проверку остальных сервисов.
+    Необязательные method (по умолчанию GET), expected_statuses (по
+    умолчанию [200]) и fallback_urls (по умолчанию []) тоже проверяются по
+    типу: так checker не получит KeyError/TypeError на неполной записи.
+    Некорректную запись вызывающий код пропускает, не роняя проверку
+    остальных сервисов.
+
+    ``fallback_urls`` — резервные адреса для повторной проверки, когда
+    основной URL ответил 403 (например, антибот-проверка Cloudflare).
+    Доступность подтверждает только успешный 2xx-ответ резервного URL.
     """
     if not isinstance(entry, dict):
         raise ServiceConfigError(
@@ -167,23 +194,7 @@ def validate_service_entry(entry: object) -> dict:
         raise ServiceConfigError("поле name должно быть непустой строкой")
 
     raw_url = entry.get("url")
-    if not isinstance(raw_url, str):
-        raise ServiceConfigError("поле url должно быть строкой")
-    url = raw_url.strip()
-    if not url or re.search(r"\s", url):
-        raise ServiceConfigError("поле url пустое или содержит пробелы")
-    try:
-        parsed = urlparse(url)
-        # Обращение к port/hostname заодно проверяет корректность хоста и
-        # порта (например, https://example.com:abc не должен проходить).
-        parsed.port
-        host = parsed.hostname
-    except ValueError as exc:
-        raise ServiceConfigError(f"поле url не разбирается: {exc}") from exc
-    if parsed.scheme.lower() not in ("http", "https") or not host:
-        raise ServiceConfigError(
-            "поле url должно быть абсолютным http/https-адресом с хостом"
-        )
+    url = _validate_service_url(raw_url, "url")
 
     raw_method = entry.get("method", "GET")
     if not isinstance(raw_method, str) or not raw_method.strip():
@@ -206,6 +217,17 @@ def validate_service_entry(entry: object) -> dict:
     if not expected_statuses:
         raise ServiceConfigError("поле expected_statuses не должно быть пустым")
 
+    raw_fallback_urls = entry.get("fallback_urls", [])
+    if raw_fallback_urls is None:
+        raw_fallback_urls = []
+    if not isinstance(raw_fallback_urls, (list, tuple)):
+        raise ServiceConfigError("поле fallback_urls должно быть списком")
+    fallback_urls: list[str] = []
+    for fallback in raw_fallback_urls:
+        fallback_url = _validate_service_url(fallback, "fallback_urls")
+        if fallback_url not in fallback_urls:
+            fallback_urls.append(fallback_url)
+
     normalized = dict(entry)
     normalized.update(
         {
@@ -214,6 +236,7 @@ def validate_service_entry(entry: object) -> dict:
             "url": url,
             "method": method,
             "expected_statuses": expected_statuses,
+            "fallback_urls": fallback_urls,
         }
     )
     return normalized
@@ -271,6 +294,11 @@ class Config:
         {
             "id": "openai",
             "name": "ChatGPT / OpenAI",
+            # Защищённая конечная точка API: без ключа OpenAI штатно отвечает
+            # 401 с WWW-Authenticate: Bearer realm="OpenAI API" (JSON
+            # «Missing bearer authentication in header»). Это подтверждает
+            # сетевой ответ, но не полный доступ: 401 ожидаем и не является
+            # ни ошибкой соединения, ни блокировкой. Авторизацию не обходим.
             "url": "https://api.openai.com/v1/models",
             "method": "GET",
             "expected_statuses": [200, 401],
@@ -281,6 +309,13 @@ class Config:
             "url": "https://claude.ai",
             "method": "GET",
             "expected_statuses": [200, 403],
+            # Cloudflare отдаёт HTML-странице 403 с антибот-проверкой даже
+            # при доступном сайте. Статические файлы того же хоста отвечают
+            # 200 и подтверждают сетевую доступность claude.ai.
+            "fallback_urls": [
+                "https://claude.ai/favicon.ico",
+                "https://claude.ai/robots.txt",
+            ],
         },
         {
             "id": "gemini",

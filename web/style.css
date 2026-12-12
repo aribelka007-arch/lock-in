@@ -254,7 +254,12 @@ input[type="number"] {
     min-width: 0;
     min-height: 0;
     padding: 12px 14px;
-    overflow: hidden;
+    /* Список сервисов прокручивается внутри себя, но при длинном баннере
+       и маленькой высоте окна должна оставаться возможность прокрутить
+       весь экран, а не терять нижние строки. */
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
 }
 
 /* ------------------------------------------------------------------ */
@@ -447,8 +452,19 @@ input[type="number"] {
 
 .alert-message {
     color: var(--text-2);
+    /* Длинное сообщение не должно вытеснять список сервисов за экран:
+       показываем несколько строк с собственной прокруткой, полный текст
+       остаётся в title и в логе. tabindex в index.html позволяет
+       прокрутить сообщение с клавиатуры. */
+    max-height: calc(1.45em * 4);
+    overflow-y: auto;
     overflow-wrap: anywhere;
     word-break: break-word;
+}
+
+.alert-message:focus-visible {
+    outline: 1px solid currentColor;
+    outline-offset: 2px;
 }
 
 .alert-close {
@@ -1104,8 +1120,10 @@ input[type="number"] {
     gap: 10px;
     min-width: 0;
     /* Секция — единственная гибкая область: она сжимается под высоту окна,
-       а прокрутка появляется внутри .table-container. */
-    min-height: 0;
+       но не ниже удобного минимума (заголовок + ~4 строки таблицы). Если
+       места совсем мало, прокручивается весь .terminal-screen, а строки
+       сервисов остаются доступны. */
+    min-height: clamp(210px, 32vh, 320px);
     padding: 11px 13px 12px;
     background: var(--bg-panel);
     border: 1px solid var(--border);
@@ -1190,9 +1208,11 @@ input[type="number"] {
 .table-container {
     flex: 1 1 auto;
     min-width: 0;
-    min-height: 0;
+    min-height: 120px;
     overflow: auto;
-    overscroll-behavior: contain;
+    /* Без overscroll-behavior: contain: таблица вложена в прокручиваемый
+       .terminal-screen, и после её конца колесо должно прокручивать экран
+       дальше, иначе нижние строки/футер остаются недоступны. */
     background: var(--bg-inset);
     border: 1px solid var(--border);
     border-radius: var(--radius);
@@ -1850,6 +1870,7 @@ input[type="number"] {
 
     .alert-message {
         min-width: 0;
+        max-height: none;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -1909,8 +1930,10 @@ input[type="number"] {
         padding: 6px 12px 7px;
     }
 
+    /* Компактное окно: заголовок + ~3–4 строки таблицы. Меньшее значение
+       обрезало низ таблицы из-за overflow: hidden у секции. */
     .services-section {
-        min-height: 0;
+        min-height: 200px;
     }
 }
 

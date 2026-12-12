@@ -167,6 +167,7 @@ class Api:
 
         service_failures: List[tuple[str, str]] = []
         unconfirmed_services: List[str] = []
+        auth_services: List[str] = []
         for item in results:
             name = str(item.get("name") or item.get("id") or "Сервис")
             availability = item.get("availability")
@@ -190,6 +191,15 @@ class Api:
                         ),
                     )
                 )
+            elif (
+                availability == Checker.AVAILABILITY_AUTH_REQUIRED
+                and item.get("auth_challenge")
+            ):
+                # Сервер сам запросил вход (например, OpenAI API без ключа):
+                # это полученный HTTP-ответ, а не сетевая ошибка/блокировка.
+                code = item.get("code")
+                suffix = f" (HTTP {code})" if code not in (None, 0) else ""
+                auth_services.append(f"{name}{suffix}")
             elif availability and availability != Checker.AVAILABILITY_AVAILABLE:
                 # HTTP-ответ получен, но доступность сервиса не подтверждена.
                 status_text = str(
@@ -226,6 +236,16 @@ class Api:
                     "kind": "services",
                     "text": "HTTP-ответ получен, но доступность не подтверждена: "
                     + ", ".join(unconfirmed_services),
+                }
+            )
+
+        if auth_services:
+            warnings.append(
+                {
+                    "kind": "services_auth",
+                    "text": "Сервис отвечает, но требует авторизацию "
+                    "(доступ без входа не проверялся): "
+                    + ", ".join(auth_services),
                 }
             )
 
@@ -620,10 +640,21 @@ class Api:
                     status_str = f"Редирект (HTTP {code})"
                     badge = "badge-warning"
                 elif availability == Checker.AVAILABILITY_AUTH_REQUIRED:
-                    status_str = "Требуется авторизация (401)"
+                    if res.get("auth_challenge"):
+                        # 401 — штатный запрос входа защищённой конечной
+                        # точкой (например, OpenAI API), а не сетевая ошибка.
+                        status_str = "Сервис отвечает, нужен вход (401)"
+                    else:
+                        status_str = "Требуется авторизация (401)"
+                    badge = "badge-warning"
+                elif availability == Checker.AVAILABILITY_BOT_CHALLENGE:
+                    status_str = f"Антибот-проверка (HTTP {code})"
                     badge = "badge-warning"
                 elif availability == Checker.AVAILABILITY_ACCESS_DENIED:
-                    status_str = "Доступ запрещён сервисом (403)"
+                    if res.get("bot_challenge"):
+                        status_str = "Антибот-проверка (HTTP 403)"
+                    else:
+                        status_str = "Доступ запрещён сервисом (403)"
                     badge = "badge-warning"
                 elif availability == Checker.AVAILABILITY_NOT_FOUND:
                     status_str = "Ресурс не найден (404)"
@@ -650,6 +681,10 @@ class Api:
                     "status": status_str,
                     "badge": badge,
                     "code": code if code is not None else 0,
+                    "primary_status_code": res.get("primary_status_code"),
+                    "fallback_url": res.get("fallback_url"),
+                    "bot_challenge": bool(res.get("bot_challenge")),
+                    "auth_challenge": bool(res.get("auth_challenge")),
                     "latency": res.get("latency_ms"),
                     "reason": res.get("explanation"),
                     "availability": availability,

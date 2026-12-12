@@ -65,6 +65,62 @@ class ServiceConfigValidationTests(unittest.TestCase):
 
         self.assertEqual(result["method"], "GET")
         self.assertEqual(result["expected_statuses"], [200])
+        self.assertEqual(result["fallback_urls"], [])
+
+    def test_fallback_urls_are_normalized(self):
+        entry = _valid_service()
+        entry["fallback_urls"] = [
+            "  https://example.com/favicon.ico  ",
+            "https://example.com/robots.txt",
+            "https://example.com/favicon.ico",
+        ]
+
+        result = validate_service_entry(entry)
+
+        self.assertEqual(
+            result["fallback_urls"],
+            [
+                "https://example.com/favicon.ico",
+                "https://example.com/robots.txt",
+            ],
+        )
+
+    def test_none_fallback_urls_are_normalized_to_empty_list(self):
+        entry = _valid_service()
+        entry["fallback_urls"] = None
+
+        result = validate_service_entry(entry)
+
+        self.assertEqual(result["fallback_urls"], [])
+
+    def test_invalid_fallback_urls_are_rejected(self):
+        cases = [
+            "https://example.com/favicon.ico",
+            ["example.com/favicon.ico"],
+            ["ftp://example.com/favicon.ico"],
+            ["https://"],
+            ["https://exa mple.com/favicon.ico"],
+            [123],
+        ]
+
+        for fallback_urls in cases:
+            with self.subTest(fallback_urls=fallback_urls):
+                entry = _valid_service()
+                entry["fallback_urls"] = fallback_urls
+                with self.assertRaises(ServiceConfigError):
+                    validate_service_entry(entry)
+
+    def test_claude_service_has_fallback_probe_urls(self):
+        claude = next(
+            item for item in config.SERVICES if item.get("id") == "claude"
+        )
+        normalized = validate_service_entry(claude)
+
+        self.assertIn("200", [str(code) for code in normalized["expected_statuses"]])
+        self.assertIn("403", [str(code) for code in normalized["expected_statuses"]])
+        self.assertTrue(normalized["fallback_urls"])
+        for url in normalized["fallback_urls"]:
+            self.assertTrue(url.startswith("https://claude.ai/"), url)
 
     def test_invalid_entries_are_rejected(self):
         cases = {

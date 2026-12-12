@@ -247,6 +247,60 @@ class Checker:
     DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
     BODY_CHUNK_SIZE = 64 * 1024
 
+    # Браузерные заголовки для проверки страниц сервисов: часть сайтов
+    # отвечает иначе на «голый» requests. Заголовки не обходят защиту, но
+    # убирают ложные отказы, вызванные неполным клиентским запросом.
+    BROWSER_HEADERS = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+        "Upgrade-Insecure-Requests": "1",
+    }
+
+    # Признаки антибот-проверки (в первую очередь Cloudflare). Такой 403
+    # означает, что сервер ответил и сеть доступна, но страницу защищает
+    # JS/капча. Это не доказательство сетевой блокировки сервиса.
+    BOT_CHALLENGE_HEADER_MARKERS = ("challenge", "manage")
+    BOT_CHALLENGE_BODY_MARKERS = (
+        "just a moment",
+        "enable javascript and cookies",
+        "checking your browser",
+        "challenge-platform",
+        "cf-chl",
+        "attention required",
+        "verify you are human",
+    )
+
+    # Для ответа 2xx признаков в теле нужно больше: Cloudflare вставляет
+    # Turnstile и скрипты challenge-platform и на обычных страницах. Поэтому
+    # успешную страницу считаем антиботом только по явным маркерам самой
+    # challenge-страницы (или по заголовку cf-mitigated).
+    BOT_CHALLENGE_STRICT_BODY_MARKERS = (
+        "just a moment",
+        "attention required",
+        "cf-chl",
+    )
+
+    # HTTP 401 с этими признаками — штатный запрос авторизации сервиса,
+    # а не сетевая ошибка и не блокировка. Для OpenAI основной сигнал —
+    # заголовок WWW-Authenticate; маркеры тела оставлены запасным
+    # вариантом для прокси/шлюзов, которые его не сохраняют.
+    AUTH_CHALLENGE_BODY_MARKERS = (
+        "missing bearer authentication",
+        "invalid_api_key",
+        "invalid api key",
+        "incorrect api key",
+        "provide an api key",
+        "authentication required",
+    )
+
     # Результат проверки сервиса разделён на три независимых слоя:
     # соединение, получение HTTP-ответа и подтверждённая доступность.
     CONNECTION_OK = "ok"
@@ -259,6 +313,9 @@ class Checker:
     AVAILABILITY_REDIRECT = "redirect"
     AVAILABILITY_AUTH_REQUIRED = "auth_required"
     AVAILABILITY_ACCESS_DENIED = "access_denied"
+    # Успешный HTTP 2xx, тело которого оказалось страницей антибот-проверки.
+    # Сеть и HTTP-ответ есть, но доступность сервиса это не подтверждает.
+    AVAILABILITY_BOT_CHALLENGE = "bot_challenge"
     AVAILABILITY_NOT_FOUND = "not_found"
     AVAILABILITY_SERVER_ERROR = "server_error"
     AVAILABILITY_HTTP_ERROR = "http_error"
@@ -1273,6 +1330,81 @@ class Checker:
             }
 
     @staticmethod
+    def _response_header(response: Any, name: str) -> str:
+        """Значение заголовка ответа без падения на заглушках в тестах."""
+        headers = getattr(response, "headers", None)
+        if headers is None:
+            return ""
+        try:
+            value = headers.get(name)
+        except Exception:
+            return ""
+        return str(value or "").strip()
+
+    @classmethod
+    def _is_bot_challenge(cls, response: Any, strict: bool = False) -> bool:
+        """Похож ли ответ на антибот-проверку, а не на блокировку сети.
+
+        Cloudflare помечает такие ответы заголовком ``cf-mitigated:
+        challenge``. Дополнительно проверяем начало тела: у заглушек в
+        тестах заголовков и тела может не быть — это не ошибка.
+
+        ``strict`` включает узкий набор маркеров для успешного 2xx: скрипты
+        Turnstile встречаются и на обычных страницах, поэтому широкие
+        текстовые признаки там давали бы ложные срабатывания.
+        """
+        mitigated = cls._response_header(response, "cf-mitigated").lower()
+        if any(marker in mitigated for marker in cls.BOT_CHALLENGE_HEADER_MARKERS):
+            return True
+
+        content = getattr(response, "_content", None)
+        if isinstance(content, str):
+            snippet = content[:65536].lower()
+        elif isinstance(content, (bytes, bytearray)):
+            snippet = bytes(content[:65536]).decode("utf-8", "ignore").lower()
+        else:
+            return False
+        markers = (
+            cls.BOT_CHALLENGE_STRICT_BODY_MARKERS
+            if strict
+            else cls.BOT_CHALLENGE_BODY_MARKERS
+        )
+        return any(marker in snippet for marker in markers)
+
+    @classmethod
+    def _is_auth_challenge(cls, response: Any) -> bool:
+        """Запросил ли сервис авторизацию в ответе 401.
+
+        Основной признак — заголовок ``WWW-Authenticate``: так сервер сам
+        сообщает, что ресурс существует и требует вход, а не блокирует сеть.
+        Для OpenAI это ``Bearer realm="OpenAI API"``. Заголовок
+        ``Proxy-Authenticate`` относится к авторизации прокси и сервисом не
+        считается. Если промежуточный слой потерял заголовок, допускаем
+        явные маркеры авторизации в JSON-теле, но не путаем их с ответом
+        прокси «Proxy Authentication Required».
+        """
+        if cls._response_header(response, "www-authenticate"):
+            return True
+        if cls._response_header(response, "proxy-authenticate"):
+            return False
+
+        content = getattr(response, "_content", None)
+        if isinstance(content, str):
+            snippet = content[:16384].lower()
+        elif isinstance(content, (bytes, bytearray)):
+            snippet = bytes(content[:16384]).decode("utf-8", "ignore").lower()
+        else:
+            return False
+        if "proxy authentication required" in snippet:
+            return False
+        return any(marker in snippet for marker in cls.AUTH_CHALLENGE_BODY_MARKERS)
+
+    @classmethod
+    def _service_headers(cls) -> Dict[str, str]:
+        """Копия браузерных заголовков: requests не должен менять словарь класса."""
+        return dict(cls.BROWSER_HEADERS)
+
+    @staticmethod
     def _status_group(status_code: int) -> str:
         """Группа HTTP-статуса для прозрачного разбора результата."""
         if 200 <= status_code < 300:
@@ -1318,7 +1450,11 @@ class Checker:
 
     @classmethod
     def _classify_http_response(
-        cls, status_code: int, expected_statuses: List[int]
+        cls,
+        status_code: int,
+        expected_statuses: List[int],
+        bot_challenge: bool = False,
+        auth_challenge: bool = False,
     ) -> Dict[str, Any]:
         """Разбирает полученный HTTP-ответ без подмены его доступностью.
 
@@ -1328,6 +1464,17 @@ class Checker:
         отказ сервера (не доказательство сетевой блокировки), 404 —
         ресурс не найден, 5xx — ошибка сервера. Поле expected_statuses
         лишь отмечает ожидаемость статуса и не делает его доступностью.
+
+        ``bot_challenge`` уточняет 403/2xx: если сервер показал антибот-
+        проверку, это подтверждает сетевой ответ, но не доступность страницы.
+        403 при этом остаётся ``access_denied`` с флагом bot_challenge, а
+        2xx с явными признаками challenge-страницы получает отдельный статус
+        ``bot_challenge``, потому что код 200 сам по себе выглядит успешным.
+
+        ``auth_challenge`` уточняет 401: сервер сам запросил авторизацию
+        (WWW-Authenticate или явные маркеры в теле). Это штатная защита
+        конечной точки, а не сетевая ошибка и не блокировка; полный доступ
+        при этом не подтверждается.
         """
         group = cls._status_group(status_code)
         expected_note = (
@@ -1337,13 +1484,26 @@ class Checker:
         )
 
         if group == "2xx":
-            availability = cls.AVAILABILITY_AVAILABLE
-            confirmed = True
-            explanation = f"Доступен (HTTP {status_code})"
-            evidence = (
-                f"Получен HTTP {status_code} — сервис ответил успешным "
-                f"статусом{expected_note}"
-            )
+            if bot_challenge:
+                availability = cls.AVAILABILITY_BOT_CHALLENGE
+                confirmed = False
+                explanation = (
+                    f"HTTP {status_code} — страница антибот-проверки: сервер "
+                    "ответил, но доступность сервиса не подтверждена"
+                )
+                evidence = (
+                    f"Получен HTTP {status_code} с признаками антибот-проверки — "
+                    "сетевое соединение установлено, но страница требует "
+                    f"проверку браузера{expected_note}"
+                )
+            else:
+                availability = cls.AVAILABILITY_AVAILABLE
+                confirmed = True
+                explanation = f"Доступен (HTTP {status_code})"
+                evidence = (
+                    f"Получен HTTP {status_code} — сервис ответил успешным "
+                    f"статусом{expected_note}"
+                )
         elif group == "3xx":
             availability = cls.AVAILABILITY_REDIRECT
             confirmed = False
@@ -1358,25 +1518,49 @@ class Checker:
         elif group == "401":
             availability = cls.AVAILABILITY_AUTH_REQUIRED
             confirmed = False
-            explanation = (
-                "Требуется авторизация (HTTP 401) — сервер ответил, "
-                "но доступ без входа не подтверждён"
-            )
-            evidence = (
-                "Получен HTTP 401 — сервис доступен по сети, но для "
-                f"доступа нужна авторизация{expected_note}"
-            )
+            if auth_challenge:
+                explanation = (
+                    "Сервис отвечает и требует авторизацию (HTTP 401) — "
+                    "это штатная защита конечной точки, а не сетевая "
+                    "ошибка или блокировка; доступ без входа не подтверждён"
+                )
+                evidence = (
+                    "Получен HTTP 401 с запросом авторизации "
+                    "(WWW-Authenticate или явные маркеры в теле) — сетевое "
+                    "соединение установлено, но доступ без входа не "
+                    f"проверялся{expected_note}"
+                )
+            else:
+                explanation = (
+                    "Требуется авторизация (HTTP 401) — сервер ответил, "
+                    "но доступ без входа не подтверждён"
+                )
+                evidence = (
+                    "Получен HTTP 401 — сервис доступен по сети, но для "
+                    f"доступа нужна авторизация{expected_note}"
+                )
         elif group == "403":
             availability = cls.AVAILABILITY_ACCESS_DENIED
             confirmed = False
-            explanation = (
-                "Доступ запрещён сервисом (HTTP 403) — ответ получен; "
-                "это не доказывает сетевую блокировку"
-            )
-            evidence = (
-                "Получен HTTP 403 — сервер отказал в доступе; ответ "
-                f"сервера сам по себе не доказывает сетевую блокировку{expected_note}"
-            )
+            if bot_challenge:
+                explanation = (
+                    "HTTP 403 — антибот-проверка: сервер ответил, но "
+                    "страница требует проверку браузера; это не блокировка сети"
+                )
+                evidence = (
+                    "Получен HTTP 403 с признаками антибот-проверки — "
+                    "сетевое соединение установлено, но доступность страницы "
+                    f"не подтверждена{expected_note}"
+                )
+            else:
+                explanation = (
+                    "Доступ запрещён сервисом (HTTP 403) — ответ получен; "
+                    "это не доказывает сетевую блокировку"
+                )
+                evidence = (
+                    "Получен HTTP 403 — сервер отказал в доступе; ответ "
+                    f"сервера сам по себе не доказывает сетевую блокировку{expected_note}"
+                )
         elif group == "404":
             availability = cls.AVAILABILITY_NOT_FOUND
             confirmed = False
@@ -1424,9 +1608,80 @@ class Checker:
             "availability": availability,
             "availability_confirmed": confirmed,
             "expected_status_match": status_code in expected_statuses,
+            "bot_challenge": bool(
+                bot_challenge
+                and (group == "403" or group == "2xx")
+            ),
+            "auth_challenge": bool(auth_challenge and group == "401"),
             "explanation": explanation,
             "evidence": evidence,
         }
+
+    def _probe_fallback_urls(
+        self, service: Dict[str, Any], proxies: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, Any]]:
+        """Пробует резервные URL после антибот-403 основного адреса.
+
+        Доступность подтверждает только 2xx-ответ резервного URL без
+        признаков антибот-проверки. Ошибки резервной проверки не превращают
+        основной HTTP-ответ в ошибку сети: они только логируются, а
+        результат остаётся прежним.
+        """
+        fallback_urls = service.get("fallback_urls") or []
+        for fallback_url in fallback_urls:
+            start_time = time.monotonic()
+            try:
+                response = self._request(
+                    "GET",
+                    fallback_url,
+                    proxies=proxies,
+                    timeout=self._timeout(),
+                    headers=self._service_headers(),
+                    allow_redirects=True,
+                )
+            except requests.RequestException as exc:
+                logger.debug(
+                    "Резервный URL %s для %s недоступен: %s",
+                    fallback_url,
+                    service["id"],
+                    self._raw_error(exc),
+                )
+                continue
+            except Exception:
+                logger.debug(
+                    "Резервная проверка %s для %s завершилась ошибкой",
+                    fallback_url,
+                    service["id"],
+                    exc_info=True,
+                )
+                continue
+
+            status_code = response.status_code
+            classification = self._classify_http_response(
+                status_code,
+                service["expected_statuses"],
+                bot_challenge=self._is_bot_challenge(
+                    response, strict=200 <= status_code < 300
+                ),
+                auth_challenge=(
+                    status_code == 401 and self._is_auth_challenge(response)
+                ),
+            )
+            if classification["availability"] == self.AVAILABILITY_AVAILABLE:
+                return {
+                    "url": fallback_url,
+                    "status_code": status_code,
+                    "classification": classification,
+                    "latency_ms": self._latency_ms(start_time),
+                }
+            logger.debug(
+                "Резервный URL %s для %s: HTTP %s (%s)",
+                fallback_url,
+                service["id"],
+                status_code,
+                classification["availability"],
+            )
+        return None
 
     def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
         """Проверяет сервис и разделяет сеть, HTTP-ответ и доступность.
@@ -1435,7 +1690,8 @@ class Checker:
         HTTP-ответ. Тайм-аут или ошибка соединения дают success=False,
         status_code=0 и http_response_received=False. Поле unlocked
         оставлено для совместимости и равно availability_confirmed:
-        доступность подтверждает только успешный 2xx-ответ.
+        доступность подтверждает только успешный 2xx-ответ без признаков
+        антибот-проверки.
         """
         try:
             service = validate_service_entry(service_cfg)
@@ -1480,14 +1736,49 @@ class Checker:
                 url,
                 proxies=proxies,
                 timeout=self._timeout(),
-                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                headers=self._service_headers(),
                 allow_redirects=True,
             )
-            latency = self._latency_ms(start_time)
-            status_code = response.status_code
-            classification = self._classify_http_response(
-                status_code, expected_statuses
+            primary_status_code = response.status_code
+            primary_challenge = self._is_bot_challenge(
+                response, strict=200 <= primary_status_code < 300
             )
+            primary_auth_challenge = (
+                primary_status_code == 401 and self._is_auth_challenge(response)
+            )
+            classification = self._classify_http_response(
+                primary_status_code,
+                expected_statuses,
+                bot_challenge=primary_challenge,
+                auth_challenge=primary_auth_challenge,
+            )
+            status_code = primary_status_code
+            fallback_url = None
+
+            # 403 часто означает антибот-проверку Cloudflare, а не блокировку
+            # сети. Резервный URL проверяем только при подтверждённой
+            # антибот-проверке: обычный 403 может быть настоящим запретом
+            # доступа, и успешный статический файл не доказывает доступность
+            # страницы. Резервный 2xx подтверждает сетевую доступность, а
+            # исходный 403 остаётся в отчёте как фактический ответ.
+            if classification["status_group"] == "403" and primary_challenge:
+                fallback = self._probe_fallback_urls(service, proxies)
+                if fallback is not None:
+                    status_code = fallback["status_code"]
+                    fallback_url = fallback["url"]
+                    classification = dict(fallback["classification"])
+                    classification["explanation"] = (
+                        f"Доступен (HTTP {status_code} через резервный URL); "
+                        "основной URL вернул HTTP 403 — антибот-проверка, "
+                        "а не сетевая блокировка"
+                    )
+                    classification["evidence"] = (
+                        "Основной URL: HTTP 403 (антибот-проверка); "
+                        f"резервный URL {fallback_url}: HTTP {status_code} — "
+                        "доступность подтверждена"
+                    )
+
+            latency = self._latency_ms(start_time)
 
             logger.debug(
                 "Сервис %s: HTTP %s (%s) через %s (%s мс)",
@@ -1503,6 +1794,16 @@ class Checker:
                 "success": True,
                 "unlocked": classification["availability_confirmed"],
                 "status_code": status_code,
+                "primary_status_code": primary_status_code,
+                "fallback_url": fallback_url,
+                "bot_challenge": bool(
+                    primary_challenge
+                    and (
+                        primary_status_code == 403
+                        or 200 <= primary_status_code < 300
+                    )
+                ),
+                "auth_challenge": bool(classification["auth_challenge"]),
                 "latency_ms": latency,
                 "connection": self.CONNECTION_OK,
                 "connection_ok": True,

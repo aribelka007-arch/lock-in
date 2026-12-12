@@ -33,12 +33,43 @@ function normalizeCheckMode(mode) {
     return mode === 'proxy' || mode === 'all' ? 'proxy' : 'direct';
 }
 
+// HTTP-код для таблицы сервисов. Если доступность подтвердил резервный URL,
+// показываем «403 → 200», чтобы фактический ответ основного адреса не терялся.
+function formatHttpStatus(service) {
+    const data = service || {};
+    const hasCode = data.code !== undefined && data.code !== null && data.code !== '';
+    const primaryCode = data.primary_status_code;
+    const hasPrimary = primaryCode !== undefined && primaryCode !== null && primaryCode !== '';
+    const fallbackUrl = data.fallback_url || '';
+    const usedFallback = Boolean(fallbackUrl) && hasPrimary
+        && (!hasCode || Number(primaryCode) !== Number(data.code));
+
+    if (usedFallback) {
+        return {
+            text: `${primaryCode} → ${hasCode ? data.code : '—'}`,
+            title: `Основной URL: HTTP ${primaryCode}; резервная проверка ${fallbackUrl}: HTTP ${hasCode ? data.code : '—'}`
+        };
+    }
+    // 401 с запросом входа — полученный ответ сервиса, а не сетевая ошибка.
+    // Полный доступ при этом не подтверждён: авторизацию не обходим.
+    const authChallenge = Boolean(data.auth_challenge)
+        && hasCode && Number(data.code) === 401;
+    const authTitle = authChallenge
+        ? 'Сервис ответил HTTP 401 и запросил авторизацию: это не сетевая ошибка и не блокировка, доступ без входа не проверялся'
+        : '';
+    return {
+        text: hasCode ? String(data.code) : '—',
+        title: authTitle
+    };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         PROXY_PORT_MIN,
         PROXY_PORT_MAX,
         validateProxyPort,
-        normalizeCheckMode
+        normalizeCheckMode,
+        formatHttpStatus
     };
 }
 
@@ -732,7 +763,9 @@ onReady(() => {
             return 'badge-danger';
         }
         if (code === 401) return 'badge-warning';
-        if (code === 403) return 'badge-danger';
+        // 403 от сервиса — это полученный HTTP-ответ, а не доказанная
+        // сетевая блокировка. Не красим его в «фатальный» красный.
+        if (code === 403) return 'badge-warning';
         if (code === 200 || code === 204) return 'badge-success';
         if (service.unlocked === true) return 'badge-success';
         if (code >= 300 && code < 400) return 'badge-warning';
@@ -779,6 +812,10 @@ onReady(() => {
             const indicatorClass = resolveIndicator(badgeClass);
             const latencyText = s.latency !== undefined && s.latency !== null ? `${s.latency} ms` : '—';
             const detailText = s.reason || s.error || '';
+            // 403 → 200: основной адрес ответил отказом/антиботом, а доступность
+            // подтвердил резервный URL. Показываем оба кода, чтобы не скрывать
+            // фактический ответ основного адреса.
+            const httpStatus = formatHttpStatus(s);
 
             return `
                 <tr>
@@ -789,7 +826,7 @@ onReady(() => {
                             ${escapeHtml(statusText)}
                         </span>
                     </td>
-                    <td class="mono">${s.code !== undefined && s.code !== null ? escapeHtml(s.code) : '—'}</td>
+                    <td class="mono"${httpStatus.title ? ` title="${escapeHtml(httpStatus.title)}"` : ''}>${escapeHtml(httpStatus.text)}</td>
                     <td class="mono">${escapeHtml(latencyText)}</td>
                     <td><div class="cell-details" title="${escapeHtml(detailText)}">${escapeHtml(detailText)}</div></td>
                 </tr>
