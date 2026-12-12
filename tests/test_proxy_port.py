@@ -10,6 +10,8 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -32,6 +34,7 @@ from proxy_port import (
     probe_port,
     proxy_target,
     resolve_proxy_port,
+    verify_http_proxy,
 )
 
 
@@ -49,7 +52,11 @@ def _closed_local_port() -> int:
 
 
 class _ListeningPort:
-    """Открывает TCP-порт на 127.0.0.1 на время теста."""
+    """Открывает TCP-порт на 127.0.0.1 на время теста.
+
+    Соединение принимается на уровне ОС, но приложение не отвечает:
+    так имитируется посторонняя программа, которая просто слушает порт.
+    """
 
     def __enter__(self) -> int:
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -60,6 +67,81 @@ class _ListeningPort:
     def __exit__(self, exc_type, exc, tb):
         self.sock.close()
         return False
+
+
+class _TcpServer:
+    """Мини-сервер на 127.0.0.1 с настраиваемым HTTP-ответом."""
+
+    def __init__(self, response: bytes = None, delay: float = 0.0, responder=None):
+        self.response = response
+        self.delay = delay
+        self.responder = responder
+        self._stop = threading.Event()
+        self._thread = None
+        self.sock = None
+
+    def __enter__(self) -> int:
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.sock.settimeout(0.05)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+        return self.sock.getsockname()[1]
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self._handle(conn)
+
+    def _handle(self, conn) -> None:
+        try:
+            conn.settimeout(0.5)
+            request = b""
+            while b"\r\n\r\n" not in request and len(request) < 4096:
+                chunk = conn.recv(1024)
+                if not chunk:
+                    return
+                request += chunk
+            if self.delay:
+                time.sleep(self.delay)
+            payload = self.responder(request) if self.responder else self.response
+            if payload:
+                conn.sendall(payload)
+        except OSError:
+            pass
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def __exit__(self, exc_type, exc, tb):
+        self._stop.set()
+        if self.sock is not None:
+            self.sock.close()
+        return False
+
+
+def _proxy_responder(request: bytes) -> bytes:
+    """Отвечает как прокси, но только на корректный CONNECT-запрос."""
+    request_line = request.split(b"\r\n", 1)[0]
+    if request_line.startswith(b"CONNECT ") and b" HTTP/1." in request_line:
+        return b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
+    return b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n"
+
+
+class _FakeHttpProxy(_TcpServer):
+    """Имитация настоящего HTTP-прокси: отвечает на CONNECT как прокси."""
+
+    def __init__(self):
+        super().__init__(responder=_proxy_responder)
 
 
 class ProxyPortConfigTests(unittest.TestCase):
@@ -86,7 +168,7 @@ class ProxyPortConfigTests(unittest.TestCase):
 class ProxyPortDetectionTests(unittest.TestCase):
     def test_detects_open_port_after_closed_one(self):
         closed = _closed_local_port()
-        with _ListeningPort() as open_port:
+        with _FakeHttpProxy() as open_port:
             result = detect_open_proxy_port(
                 host="127.0.0.1",
                 candidates=[closed, open_port],
@@ -116,7 +198,7 @@ class ProxyPortDetectionTests(unittest.TestCase):
 
     def test_fallback_port_is_probed_even_if_not_in_candidates(self):
         closed = _closed_local_port()
-        with _ListeningPort() as open_fallback:
+        with _FakeHttpProxy() as open_fallback:
             with patch.object(config, "DEFAULT_PROXY_PORT", open_fallback):
                 result = detect_open_proxy_port(
                     host="127.0.0.1",
@@ -147,7 +229,7 @@ class ProxyPortDetectionTests(unittest.TestCase):
 
     def test_auto_resolution_chooses_open_port(self):
         closed = _closed_local_port()
-        with _ListeningPort() as open_port:
+        with _FakeHttpProxy() as open_port:
             with patch.object(config, "PROXY_PORT_CANDIDATES", (closed, open_port)):
                 result = resolve_proxy_port(None, host="127.0.0.1", timeout=0.3)
 
@@ -160,6 +242,132 @@ class ProxyPortDetectionTests(unittest.TestCase):
         result = probe_port("127.0.0.1", closed, timeout=0.1)
         self.assertFalse(result["open"], result)
         self.assertEqual(result["port"], closed)
+
+    def test_non_proxy_open_port_is_not_confirmed(self):
+        fallback = _closed_local_port()
+        with _ListeningPort() as open_port:
+            with patch.object(config, "DEFAULT_PROXY_PORT", fallback):
+                result = detect_open_proxy_port(
+                    host="127.0.0.1",
+                    candidates=[open_port],
+                    timeout=0.1,
+                )
+
+        self.assertFalse(result["found"], result)
+        self.assertIsNone(result["open_port"])
+        self.assertEqual(result["port"], fallback)
+        probe = result["probes"][0]
+        self.assertTrue(probe["open"])
+        self.assertFalse(probe["http_proxy"])
+        self.assertIn("не подтверждены как HTTP-прокси", result["message"])
+
+    def test_detection_skips_non_proxy_port_and_finds_later_proxy(self):
+        with _ListeningPort() as non_proxy_port:
+            with _FakeHttpProxy() as proxy_port:
+                result = detect_open_proxy_port(
+                    host="127.0.0.1",
+                    candidates=[non_proxy_port, proxy_port],
+                    timeout=0.3,
+                )
+
+        self.assertTrue(result["found"], result)
+        self.assertEqual(result["port"], proxy_port)
+        self.assertEqual(result["open_port"], proxy_port)
+
+    def test_explicit_non_proxy_open_port_is_not_confirmed(self):
+        with _ListeningPort() as open_port:
+            result = resolve_proxy_port(
+                open_port,
+                host="127.0.0.1",
+                timeout=0.1,
+                probe=True,
+            )
+
+        self.assertFalse(result["found"], result)
+        self.assertIsNone(result["open_port"])
+        self.assertEqual(result["port"], open_port)
+        self.assertIn("не отвечает как HTTP-прокси", result["message"])
+
+    def test_explicit_http_proxy_is_confirmed(self):
+        with _FakeHttpProxy() as proxy_port:
+            result = resolve_proxy_port(
+                proxy_port,
+                host="127.0.0.1",
+                timeout=0.3,
+                probe=True,
+            )
+
+        self.assertTrue(result["found"], result)
+        self.assertEqual(result["port"], proxy_port)
+        self.assertTrue(result["probes"][0]["http_proxy"])
+
+
+class HttpProxyVerificationTests(unittest.TestCase):
+    def test_http_proxy_response_is_detected(self):
+        with _FakeHttpProxy() as port:
+            result = verify_http_proxy("127.0.0.1", port, timeout=0.3)
+
+        self.assertTrue(result["http_proxy"], result)
+        self.assertEqual(result["status_code"], 502)
+        self.assertIsNone(result["error"])
+
+    def test_typical_proxy_statuses_are_detected(self):
+        cases = {
+            200: "Connection established",
+            403: "Forbidden",
+            407: "Proxy Authentication Required",
+        }
+        for status, reason in cases.items():
+            with self.subTest(status=status):
+                response = (
+                    f"HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\n\r\n"
+                ).encode("ascii")
+                with _TcpServer(response=response) as port:
+                    result = verify_http_proxy("127.0.0.1", port, timeout=0.3)
+
+                self.assertTrue(result["http_proxy"], result)
+                self.assertEqual(result["status_code"], status)
+
+    def test_ordinary_http_server_is_not_proxy(self):
+        response = b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n"
+        with _TcpServer(response=response) as port:
+            result = verify_http_proxy("127.0.0.1", port, timeout=0.3)
+
+        self.assertFalse(result["http_proxy"], result)
+        self.assertEqual(result["status_code"], 501)
+        self.assertIn("не как HTTP-прокси", result["error"])
+
+    def test_non_http_response_is_rejected(self):
+        with _TcpServer(response=b"SSH-2.0-OpenSSH_9.0\r\n") as port:
+            result = verify_http_proxy("127.0.0.1", port, timeout=0.3)
+
+        self.assertFalse(result["http_proxy"], result)
+        self.assertIsNone(result["status_code"])
+        self.assertIn("не похож на HTTP", result["error"])
+
+    def test_connection_closed_without_response_is_rejected(self):
+        with _TcpServer(response=b"") as port:
+            result = verify_http_proxy("127.0.0.1", port, timeout=0.3)
+
+        self.assertFalse(result["http_proxy"], result)
+        self.assertIn("без HTTP-ответа", result["error"])
+
+    def test_connection_refused_is_reported_without_exception(self):
+        closed = _closed_local_port()
+        result = verify_http_proxy("127.0.0.1", closed, timeout=0.1)
+
+        self.assertFalse(result["http_proxy"], result)
+        self.assertIsNotNone(result["error"])
+
+    def test_silent_port_times_out_within_hard_limit(self):
+        with _TcpServer(response=None, delay=0.6) as port:
+            started = time.monotonic()
+            result = verify_http_proxy("127.0.0.1", port, timeout=0.1)
+            elapsed = time.monotonic() - started
+
+        self.assertFalse(result["http_proxy"], result)
+        self.assertIn("Таймаут", result["error"])
+        self.assertLess(elapsed, 0.5, f"проверка заняла {elapsed:.2f} с")
 
 
 class IPv6ProxyUrlTests(unittest.TestCase):

@@ -28,13 +28,21 @@ LOG_FILENAME = "lockin.log"
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUP_COUNT = 3
 ICON_FILENAME = "app.ico"
+# Минимальный интервал между необязательными событиями UI для одного запуска.
+# Ограничение действует отдельно для каждого run_id: события параллельных
+# проверок не должны глушить друг друга. Итоговые события отправляются с
+# force=True и под ограничение не попадают.
+EVENT_MIN_INTERVAL = 0.08
 
 
 class Api:
     def __init__(self, window_ref=None):
         self._window_ref = window_ref
         self._emit_lock = threading.Lock()
-        self._last_emit_ts = 0.0
+        # Ограничение частоты событий — отдельное окно на каждый запуск.
+        # Общий таймстамп заставлял параллельные проверки глушить события
+        # друг друга (потеря промежуточных обновлений service-result).
+        self._emit_ts: Dict[str, float] = {}
         # Активная проверка: нужна, чтобы перед новым запуском закрыть
         # сессии предыдущего и не оставить сокеты на старом маршруте TUN.
         self._check_lock = threading.Lock()
@@ -58,11 +66,12 @@ class Api:
         if run_id:
             # UI отбрасывает события опоздавшего предыдущего запуска.
             payload_data["run_id"] = run_id
+        key = run_id or ""
         with self._emit_lock:
             now = time.monotonic()
-            if not force and (now - self._last_emit_ts) < 0.08:
+            last_ts = self._emit_ts.get(key, 0.0)
+            if not force and (now - last_ts) < EVENT_MIN_INTERVAL:
                 return
-            self._last_emit_ts = now
             try:
                 payload = json.dumps(payload_data, ensure_ascii=False, default=str)
                 script = (
@@ -72,6 +81,15 @@ class Api:
                 self._window_ref.evaluate_js(script)
             except Exception:
                 logger.debug("Не удалось отправить событие %s в UI", event_name)
+                return
+            # Окно обновляем только после успешной отправки: сбой evaluate_js
+            # не должен глушить следующие события этого запуска.
+            self._emit_ts[key] = now
+
+    def _release_emit_state(self, run_id: str) -> None:
+        """Убирает состояние ограничения частоты завершённого запуска."""
+        with self._emit_lock:
+            self._emit_ts.pop(run_id or "", None)
 
     @staticmethod
     def _fatal_summary(message: str) -> Dict[str, Any]:
@@ -301,6 +319,7 @@ class Api:
         finally:
             if checker is not None:
                 self._deactivate_checker(checker)
+            self._release_emit_state(token)
 
     @staticmethod
     def _prepare_target(port, mode):
