@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+import html
 import ipaddress
 import logging
 import math
@@ -399,6 +400,26 @@ class Checker:
         "authentication required",
     )
 
+    # Признаки недоступности сервиса по стране в теле ответа. Сервис может
+    # ответить HTTP 200, но страницей «Gemini пока не поддерживается в вашей
+    # стране…»: сеть и HTTP-ответ есть, а доступность продукта из этой страны
+    # не подтверждена. Маркеры намеренно узкие, чтобы обычный текст страницы
+    # не превращался в ложную «блокировку по региону».
+    REGION_UNAVAILABLE_MARKERS = (
+        "пока не поддерживается в вашей стране",
+        "не поддерживается в вашей стране",
+        "not available in your country",
+        "isn't available in your country",
+        "is not available in your country",
+        "unavailable in your country",
+    )
+    _SCRIPT_STYLE_RE = re.compile(
+        r"<(script|style)\b[^>]*>.*?(?:</\1\s*>|$)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    _HTML_TAG_RE = re.compile(r"<[^<>]*>")
+    _WHITESPACE_RE = re.compile(r"\s+")
+
     # Результат проверки сервиса разделён на три независимых слоя:
     # соединение, получение HTTP-ответа и подтверждённая доступность.
     CONNECTION_OK = "ok"
@@ -414,6 +435,9 @@ class Checker:
     # Успешный HTTP 2xx, тело которого оказалось страницей антибот-проверки.
     # Сеть и HTTP-ответ есть, но доступность сервиса это не подтверждает.
     AVAILABILITY_BOT_CHALLENGE = "bot_challenge"
+    # Сервис сообщил в теле ответа, что недоступен в стране клиента. HTTP
+    # может быть успешным, но доступность продукта не подтверждена.
+    AVAILABILITY_REGION_BLOCKED = "region_blocked"
     AVAILABILITY_NOT_FOUND = "not_found"
     AVAILABILITY_SERVER_ERROR = "server_error"
     AVAILABILITY_HTTP_ERROR = "http_error"
@@ -1498,6 +1522,74 @@ class Checker:
         return any(marker in snippet for marker in cls.AUTH_CHALLENGE_BODY_MARKERS)
 
     @classmethod
+    def _body_text_variants(cls, response: Any) -> List[str]:
+        """Нормализует уже прочитанное тело для поиска текстовых маркеров.
+
+        Читает только ``response._content`` — то, что уже попало в память
+        под действующим лимитом тела. Дополнительных запросов и чтения нет.
+        Тело декодируется двумя способами (UTF-8 с игнорированием битых
+        байтов и объявленная кодировка ответа), чтобы не потерять маркер
+        из-за неверного charset или обрыва посередине символа. Из HTML
+        вырезаются script/style и теги, сущности декодируются, регистр и
+        пробелы/переносы нормализуются. Битый или обрезанный HTML не
+        вызывает исключений.
+        """
+        content = getattr(response, "_content", None)
+        if isinstance(content, str):
+            variants = [content]
+        elif isinstance(content, (bytes, bytearray)):
+            raw = bytes(content)
+            variants = [raw.decode("utf-8", "ignore")]
+            encoding = getattr(response, "encoding", None)
+            if isinstance(encoding, str) and encoding.strip():
+                normalized_encoding = encoding.strip().lower().replace("_", "-")
+                if normalized_encoding not in ("utf-8", "utf8"):
+                    try:
+                        variants.append(raw.decode(encoding, "ignore"))
+                    except (LookupError, TypeError):
+                        logger.debug(
+                            "Неизвестная кодировка ответа %r", encoding
+                        )
+        else:
+            return []
+
+        texts: List[str] = []
+        for text in variants:
+            if not text:
+                continue
+            normalized = cls._normalize_marker_text(text)
+            if normalized and normalized not in texts:
+                texts.append(normalized)
+        return texts
+
+    @classmethod
+    def _normalize_marker_text(cls, text: str) -> str:
+        """Снимает разметку и нормализует текст для поиска маркера."""
+        text = cls._SCRIPT_STYLE_RE.sub(" ", text)
+        # Теги вырезаем до декодирования сущностей: экранированный текст
+        # (&lt;b&gt;) — это видимый текст, а не разметка.
+        text = cls._HTML_TAG_RE.sub(" ", text)
+        try:
+            text = html.unescape(text)
+        except Exception:
+            logger.debug("Не удалось декодировать HTML-сущности", exc_info=True)
+        # Типографские апострофы приводим к ASCII: «isn’t» → «isn't».
+        text = text.replace("\u2019", "'").replace("\u2018", "'")
+        text = text.replace("\xa0", " ")
+        return cls._WHITESPACE_RE.sub(" ", text).casefold().strip()
+
+    @classmethod
+    def _region_unavailable_in_body(cls, response: Any) -> bool:
+        """Сообщает ли уже прочитанное тело о недоступности по стране."""
+        for text in cls._body_text_variants(response):
+            if any(
+                marker.casefold() in text
+                for marker in cls.REGION_UNAVAILABLE_MARKERS
+            ):
+                return True
+        return False
+
+    @classmethod
     def _service_headers(cls) -> Dict[str, str]:
         """Копия браузерных заголовков: requests не должен менять словарь класса."""
         return dict(cls.BROWSER_HEADERS)
@@ -1553,6 +1645,7 @@ class Checker:
         expected_statuses: List[int],
         bot_challenge: bool = False,
         auth_challenge: bool = False,
+        region_blocked: bool = False,
     ) -> Dict[str, Any]:
         """Разбирает полученный HTTP-ответ без подмены его доступностью.
 
@@ -1573,6 +1666,10 @@ class Checker:
         (WWW-Authenticate или явные маркеры в теле). Это штатная защита
         конечной точки, а не сетевая ошибка и не блокировка; полный доступ
         при этом не подтверждается.
+
+        ``region_blocked`` сильнее статуса: если в уже прочитанном теле
+        найдена фраза о недоступности по стране, сервис не считается
+        доступным даже при HTTP 200.
         """
         group = cls._status_group(status_code)
         expected_note = (
@@ -1580,6 +1677,28 @@ class Checker:
             if status_code in expected_statuses
             else ""
         )
+
+        if region_blocked:
+            return {
+                "status_group": group,
+                "availability": cls.AVAILABILITY_REGION_BLOCKED,
+                "availability_confirmed": False,
+                "expected_status_match": status_code in expected_statuses,
+                "bot_challenge": bool(
+                    bot_challenge and (group == "403" or group == "2xx")
+                ),
+                "auth_challenge": bool(auth_challenge and group == "401"),
+                "region_blocked": True,
+                "explanation": (
+                    f"Ограничено по региону (HTTP {status_code}) — сервис "
+                    "сообщает, что недоступен в вашей стране"
+                ),
+                "evidence": (
+                    "В теле HTTP-ответа найдена фраза о недоступности по "
+                    "стране — ответ получен, но доступность сервиса не "
+                    f"подтверждена{expected_note}"
+                ),
+            }
 
         if group == "2xx":
             if bot_challenge:
@@ -1711,6 +1830,7 @@ class Checker:
                 and (group == "403" or group == "2xx")
             ),
             "auth_challenge": bool(auth_challenge and group == "401"),
+            "region_blocked": False,
             "explanation": explanation,
             "evidence": evidence,
         }
@@ -1764,6 +1884,7 @@ class Checker:
                 auth_challenge=(
                     status_code == 401 and self._is_auth_challenge(response)
                 ),
+                region_blocked=self._region_unavailable_in_body(response),
             )
             if classification["availability"] == self.AVAILABILITY_AVAILABLE:
                 return {
@@ -1792,7 +1913,7 @@ class Checker:
         status_code=0 и http_response_received=False. Поле unlocked
         оставлено для совместимости и равно availability_confirmed:
         доступность подтверждает только успешный 2xx-ответ без признаков
-        антибот-проверки.
+        антибот-проверки и без фразы о недоступности по стране в теле.
         """
         try:
             service = validate_service_entry(service_cfg)
@@ -1821,6 +1942,7 @@ class Checker:
                 "availability": self.AVAILABILITY_INVALID_CONFIG,
                 "availability_confirmed": False,
                 "expected_status_match": False,
+                "region_blocked": False,
                 "explanation": message,
                 "evidence": "Проверка не выполнялась: запись сервиса некорректна",
                 "error": message,
@@ -1849,11 +1971,13 @@ class Checker:
             primary_auth_challenge = (
                 primary_status_code == 401 and self._is_auth_challenge(response)
             )
+            primary_region_blocked = self._region_unavailable_in_body(response)
             classification = self._classify_http_response(
                 primary_status_code,
                 expected_statuses,
                 bot_challenge=primary_challenge,
                 auth_challenge=primary_auth_challenge,
+                region_blocked=primary_region_blocked,
             )
             status_code = primary_status_code
             fallback_url = None
@@ -1870,7 +1994,11 @@ class Checker:
             # доступа, и успешный статический файл не доказывает доступность
             # страницы. Резервный 2xx подтверждает сетевую доступность, а
             # исходный 403 остаётся в отчёте как фактический ответ.
-            if classification["status_group"] == "403" and primary_challenge:
+            if (
+                classification["status_group"] == "403"
+                and primary_challenge
+                and not primary_region_blocked
+            ):
                 fallback = self._probe_fallback_urls(service, proxies)
                 if fallback is not None:
                     status_code = fallback["status_code"]
@@ -1925,6 +2053,7 @@ class Checker:
                 "availability": classification["availability"],
                 "availability_confirmed": classification["availability_confirmed"],
                 "expected_status_match": classification["expected_status_match"],
+                "region_blocked": bool(classification.get("region_blocked")),
                 "explanation": classification["explanation"],
                 "evidence": classification["evidence"],
                 "error": None,
@@ -1950,6 +2079,7 @@ class Checker:
                 "availability": self._availability_for_connection(connection),
                 "availability_confirmed": False,
                 "expected_status_match": False,
+                "region_blocked": False,
                 "explanation": message,
                 "evidence": f"HTTP-ответ не получен: {message}",
                 "error": message,
@@ -1975,6 +2105,7 @@ class Checker:
                 "availability": self.AVAILABILITY_INTERNAL_ERROR,
                 "availability_confirmed": False,
                 "expected_status_match": False,
+                "region_blocked": False,
                 "explanation": message,
                 "evidence": "Внутренняя ошибка проверки — HTTP-ответ не разобран",
                 "error": message,

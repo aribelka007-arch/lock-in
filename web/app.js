@@ -803,6 +803,14 @@ onReady(() => {
 
     function resolveBadge(service) {
         if (!service) return 'badge-neutral';
+
+        // Сервис сам сообщил о недоступности по региону: http-код может быть
+        // 200, но доступность не подтверждена — не красим в «успех» даже
+        // если бэкенд ошибочно прислал success-бейдж.
+        if (service.availability === 'region_blocked' || service.region_blocked === true) {
+            return 'badge-warning';
+        }
+
         if (BADGE_CLASSES.includes(service.badge)) return service.badge;
 
         const hasCode = service.code !== undefined && service.code !== null && service.code !== '';

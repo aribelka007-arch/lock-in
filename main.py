@@ -168,6 +168,7 @@ class Api:
         service_failures: List[tuple[str, str]] = []
         unconfirmed_services: List[str] = []
         auth_services: List[str] = []
+        region_services: List[str] = []
         for item in results:
             name = str(item.get("name") or item.get("id") or "Сервис")
             availability = item.get("availability")
@@ -200,6 +201,12 @@ class Api:
                 code = item.get("code")
                 suffix = f" (HTTP {code})" if code not in (None, 0) else ""
                 auth_services.append(f"{name}{suffix}")
+            elif availability == Checker.AVAILABILITY_REGION_BLOCKED:
+                # Сервис ответил, но сам сообщил, что недоступен по стране.
+                # Это не сетевая ошибка и не подтверждённая доступность.
+                code = item.get("code")
+                suffix = f" (HTTP {code})" if code not in (None, 0) else ""
+                region_services.append(f"{name}{suffix}")
             elif availability and availability != Checker.AVAILABILITY_AVAILABLE:
                 # HTTP-ответ получен, но доступность сервиса не подтверждена.
                 status_text = str(
@@ -246,6 +253,16 @@ class Api:
                     "text": "Сервис отвечает, но требует авторизацию "
                     "(доступ без входа не проверялся): "
                     + ", ".join(auth_services),
+                }
+            )
+
+        if region_services:
+            warnings.append(
+                {
+                    "kind": "services_region",
+                    "text": "Ограничено по региону (доступность не "
+                    "подтверждена): "
+                    + ", ".join(region_services),
                 }
             )
 
@@ -659,6 +676,11 @@ class Api:
                 elif availability == Checker.AVAILABILITY_BOT_CHALLENGE:
                     status_str = f"Антибот-проверка (HTTP {code})"
                     badge = "badge-warning"
+                elif availability == Checker.AVAILABILITY_REGION_BLOCKED:
+                    # Сервис сам сообщил в теле, что недоступен в стране:
+                    # HTTP-ответ получен, но доступность не подтверждена.
+                    status_str = f"Ограничено по региону (HTTP {code})"
+                    badge = "badge-warning"
                 elif availability == Checker.AVAILABILITY_ACCESS_DENIED:
                     if res.get("bot_challenge"):
                         status_str = "Антибот-проверка (HTTP 403)"
@@ -696,6 +718,7 @@ class Api:
                     "country_source": country_info["country_source"],
                     "bot_challenge": bool(res.get("bot_challenge")),
                     "auth_challenge": bool(res.get("auth_challenge")),
+                    "region_blocked": bool(res.get("region_blocked")),
                     "latency": res.get("latency_ms"),
                     "reason": res.get("explanation"),
                     "availability": availability,
@@ -734,6 +757,7 @@ class Api:
                 "http_response_received": False,
                 "availability_confirmed": False,
                 "unlocked": False,
+                "region_blocked": False,
             }
 
         if total > 0:
