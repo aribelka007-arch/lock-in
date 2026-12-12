@@ -28,7 +28,7 @@ test('бейдж сервиса ссылается на локальный фл�
     assert.equal(badge.flagSrc, 'flags/de.png');
     assert.equal(badge.hasFlag, true);
     assert.equal(badge.className, 'country-badge');
-    assert.match(badge.title, /по заголовку ответа сервиса/);
+    assert.match(badge.title, /по заголовку\/редиректу\/телу ответа сервиса/);
 });
 
 test('фолбэк по IP маршрута визуально отличается и честно описан', () => {

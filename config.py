@@ -166,6 +166,60 @@ def _validate_service_url(value: object, field: str) -> str:
     return url
 
 
+def _validate_optional_url(entry: dict, field: str) -> str | None:
+    """Необязательный абсолютный URL: отсутствие допустимо, пустая строка — нет."""
+    raw = entry.get(field)
+    if raw is None:
+        return None
+    if isinstance(raw, str) and not raw.strip():
+        raise ServiceConfigError(f"поле {field} не должно быть пустым")
+    return _validate_service_url(raw, field)
+
+
+def _validate_pattern_list(entry: dict, field: str) -> list[str]:
+    """Список непустых подстрок для правил блокировки."""
+    raw = entry.get(field, [])
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ServiceConfigError(f"поле {field} должно быть списком")
+    patterns: list[str] = []
+    for pattern in raw:
+        if not isinstance(pattern, str):
+            raise ServiceConfigError(
+                f"поле {field} должно содержать только строки"
+            )
+        text = pattern.strip()
+        if not text:
+            raise ServiceConfigError(
+                f"поле {field} не должно содержать пустых строк"
+            )
+        if text not in patterns:
+            patterns.append(text)
+    return patterns
+
+
+def _validate_country_regex(entry: dict) -> str | None:
+    """Необязательное регулярное выражение с группой для ISO-кода страны."""
+    raw = entry.get("country_regex")
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ServiceConfigError("поле country_regex должно быть непустой строкой")
+    pattern = raw.strip()
+    try:
+        compiled = re.compile(pattern)
+    except re.error as exc:
+        raise ServiceConfigError(
+            f"поле country_regex не компилируется: {exc}"
+        ) from exc
+    if compiled.groups < 1:
+        raise ServiceConfigError(
+            "поле country_regex должно содержать группу с кодом страны"
+        )
+    return pattern
+
+
 def validate_service_entry(entry: object) -> dict:
     """Проверяет одну запись SERVICES и возвращает нормализованную копию.
 
@@ -179,6 +233,19 @@ def validate_service_entry(entry: object) -> dict:
     ``fallback_urls`` — резервные адреса для повторной проверки, когда
     основной URL ответил 403 (например, антибот-проверка Cloudflare).
     Доступность подтверждает только успешный 2xx-ответ резервного URL.
+
+    Декларативные правила проверки (все необязательны, обратная
+    совместимость сохранена):
+
+    * ``probe_url`` — целевой URL проверки; если не задан, используется url;
+    * ``secondary_url`` — второй целевой URL (например, полный каталог
+      Netflix после проверки Originals);
+    * ``blocked_url_patterns`` — подстроки в конечном URL/редиректах,
+      означающие геоблок;
+    * ``blocked_body_patterns`` — подстроки в уже прочитанном теле ответа,
+      означающие геоблок;
+    * ``country_regex`` — регулярное выражение с группой для ISO-кода
+      страны в теле ответа сервиса.
     """
     if not isinstance(entry, dict):
         raise ServiceConfigError(
@@ -237,6 +304,15 @@ def validate_service_entry(entry: object) -> dict:
             "method": method,
             "expected_statuses": expected_statuses,
             "fallback_urls": fallback_urls,
+            "probe_url": _validate_optional_url(entry, "probe_url"),
+            "secondary_url": _validate_optional_url(entry, "secondary_url"),
+            "blocked_url_patterns": _validate_pattern_list(
+                entry, "blocked_url_patterns"
+            ),
+            "blocked_body_patterns": _validate_pattern_list(
+                entry, "blocked_body_patterns"
+            ),
+            "country_regex": _validate_country_regex(entry),
         }
     )
     return normalized
@@ -299,14 +375,23 @@ class Config:
             # «Missing bearer authentication in header»). Это подтверждает
             # сетевой ответ, но не полный доступ: 401 ожидаем и не является
             # ни ошибкой соединения, ни блокировкой. Авторизацию не обходим.
+            # В неподдерживаемой стране OpenAI отвечает 403 с кодом
+            # unsupported_country_region_territory — это геоблок, а не WAF.
             "url": "https://api.openai.com/v1/models",
+            "probe_url": "https://api.openai.com/v1/models",
             "method": "GET",
             "expected_statuses": [200, 401],
+            "blocked_body_patterns": [
+                "unsupported_country",
+                "country, region, or territory not supported",
+                "not available in your country",
+            ],
         },
         {
             "id": "claude",
             "name": "Anthropic Claude",
             "url": "https://claude.ai",
+            "probe_url": "https://claude.ai",
             "method": "GET",
             "expected_statuses": [200, 403],
             # Cloudflare отдаёт HTML-странице 403 с антибот-проверкой даже
@@ -316,27 +401,68 @@ class Config:
                 "https://claude.ai/favicon.ico",
                 "https://claude.ai/robots.txt",
             ],
+            "blocked_body_patterns": [
+                "not available in your country",
+                "not available in your region",
+                "unsupported country",
+                "app-unavailable-in-region",
+            ],
         },
         {
             "id": "gemini",
             "name": "Google Gemini",
             "url": "https://gemini.google.com",
+            "probe_url": "https://gemini.google.com",
             "method": "GET",
             "expected_statuses": [200, 302, 403],
+            "blocked_body_patterns": [
+                "not available in your country",
+                "isn't available in your country",
+                "unsupported country",
+            ],
         },
         {
             "id": "youtube",
             "name": "YouTube",
-            "url": "https://www.youtube.com/generate_204",
+            # Главная страница отдаёт в JSON-конфиге countryCode страны,
+            # которую видит YouTube. Код читается регулярным выражением из
+            # уже ограниченного тела (не больше 1 МиБ).
+            "url": "https://www.youtube.com/",
+            "probe_url": "https://www.youtube.com/",
             "method": "GET",
-            "expected_statuses": [204, 200],
+            "expected_statuses": [200],
+            "country_regex": r'"countryCode"\s*:\s*"([A-Za-z]{2})"',
+            "blocked_body_patterns": [
+                "not available in your country",
+                "this video isn't available",
+                "unsupported country",
+            ],
         },
         {
             "id": "netflix",
             "name": "Netflix",
-            "url": "https://www.netflix.com/title/80192098",
+            # Пара URL отличает полный доступ от Originals-only: основной
+            # адрес — фильм Netflix Originals, второй — обычный титул
+            # полного каталога. 404/редирект на /unavailable по второму
+            # адресу означает региональное ограничение каталога, а не
+            # полную доступность.
+            "url": "https://www.netflix.com/title/80018499",
+            "probe_url": "https://www.netflix.com/title/80018499",
+            "secondary_url": "https://www.netflix.com/title/70143836",
             "method": "GET",
             "expected_statuses": [200, 301, 302, 404],
+            "blocked_url_patterns": [
+                "/unavailable",
+                "/not-available",
+                "/unsupported",
+                "region-blocked",
+            ],
+            "blocked_body_patterns": [
+                "not available in your country",
+                "not available in your region",
+                "this title is not available",
+                "unavailable in your country",
+            ],
         },
     ]
 

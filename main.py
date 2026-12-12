@@ -34,6 +34,11 @@ ICON_FILENAME = "app.ico"
 # force=True и под ограничение не попадают.
 EVENT_MIN_INTERVAL = 0.08
 
+# Ограниченный пул массовой проверки сервисов. Константа модуля, а не атрибут
+# Checker: в тестах класс Checker подменяется заглушкой, и атрибут-заглушка
+# сломала бы min() в ThreadPoolExecutor.
+SERVICE_MAX_WORKERS = 6
+
 
 def effective_mode(mode: Any) -> str:
     """Нормализует режим проверки для UI, логов и диагностики.
@@ -63,6 +68,18 @@ class Api:
         self._last_summary: Optional[Dict[str, Any]] = None
         self._last_error: Optional[str] = None
         self._last_detection: Optional[Dict[str, Any]] = None
+        # Данные последнего полного прогона: нужны для точечного ретеста,
+        # чтобы обновить только одну строку и пересчитать сводку.
+        self._last_ip_info: Optional[Dict[str, Any]] = None
+        self._last_dns_info: Optional[Dict[str, Any]] = None
+        self._last_results: List[Dict[str, Any]] = []
+        # Точечные ретесты не должны идти одновременно: они обновляют общий
+        # снимок последнего прогона и пересчитывают сводку.
+        self._retest_lock = threading.Lock()
+        # Поколение снимка защищает от записи устаревшего/отменённого
+        # прогона поверх свежего ретеста.
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_generation = 0
 
     def _emit(
         self,
@@ -289,6 +306,153 @@ class Api:
             "warnings": warnings,
         }
 
+    @staticmethod
+    def _format_service_result(
+        res: Dict[str, Any], route_country: Optional[str]
+    ) -> Dict[str, Any]:
+        """Преобразует технический результат checker в строку для UI.
+
+        Используется и полным прогоном, и точечным ретестом: правила
+        честного статуса (2xx — доступен, 401/403/429/5xx — не доступен,
+        геоблок — отдельно) должны совпадать в обоих путях.
+        """
+        # Полный технический текст — только в лог, в UI уходит короткий error.
+        raw_error = res.get("raw_error")
+        if raw_error:
+            logger.warning(
+                "Проверка %s (%s): %s",
+                res.get("name") or res.get("id"),
+                res.get("status_code", 0),
+                raw_error,
+            )
+
+        # Страну сервиса показываем честно: приоритет у ответа сервиса
+        # (заголовок/редирект/страна в теле), затем — страна IP-маршрута.
+        # Если HTTP-ответ не получен, страну не выдумываем.
+        country_info = resolve_service_country(
+            res.get("country"),
+            route_country,
+            response_received=bool(res.get("http_response_received")),
+        )
+
+        if res.get("success"):
+            code = res.get("status_code")
+            availability = res.get("availability")
+            unlocked = bool(
+                res.get("availability_confirmed", res.get("unlocked"))
+            )
+
+            # 2xx — единственный статус, подтверждающий доступность.
+            # Остальные ответы показываем отдельно, не выдавая их за
+            # успешный доступ и не называя 403 сетевой блокировкой.
+            if availability == Checker.AVAILABILITY_AVAILABLE:
+                status_str = "Доступен"
+                badge = "badge-success"
+            elif availability == Checker.AVAILABILITY_REDIRECT:
+                status_str = f"Редирект (HTTP {code})"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_AUTH_REQUIRED:
+                if res.get("auth_challenge"):
+                    # 401 — штатный запрос входа защищённой конечной
+                    # точкой (например, OpenAI API), а не сетевая ошибка.
+                    status_str = "Сервис отвечает, нужен вход (401)"
+                else:
+                    status_str = "Требуется авторизация (401)"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_BOT_CHALLENGE:
+                status_str = f"Антибот-проверка (HTTP {code})"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_REGION_BLOCKED:
+                # Сервис сам сообщил в теле/редиректе, что недоступен в
+                # стране: HTTP-ответ получен, но доступность не подтверждена.
+                status_str = f"Ограничено по региону (HTTP {code})"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_RATE_LIMITED:
+                status_str = f"Ограничение запросов (HTTP {code})"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_ACCESS_DENIED:
+                if res.get("bot_challenge"):
+                    status_str = "Антибот-проверка (HTTP 403)"
+                else:
+                    status_str = "Доступ запрещён сервисом (403)"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_NOT_FOUND:
+                status_str = "Ресурс не найден (404)"
+                badge = "badge-warning"
+            elif availability == Checker.AVAILABILITY_SERVER_ERROR:
+                status_str = f"Ошибка сервера (HTTP {code})"
+                badge = "badge-danger"
+            elif availability == Checker.AVAILABILITY_HTTP_ERROR:
+                status_str = f"HTTP {code}"
+                badge = "badge-warning"
+            elif code in (200, 204) or unlocked:
+                status_str = "Доступен"
+                badge = "badge-success"
+            elif code is None or code == 0:
+                status_str = "Ошибка соединения"
+                badge = "badge-danger"
+            else:
+                status_str = f"Статус {code}"
+                badge = "badge-warning"
+
+            return {
+                "id": res.get("id"),
+                "name": res.get("name"),
+                "status": status_str,
+                "badge": badge,
+                "code": code if code is not None else 0,
+                "primary_status_code": res.get("primary_status_code"),
+                "fallback_url": res.get("fallback_url"),
+                "secondary_status_code": res.get("secondary_status_code"),
+                "secondary_url": res.get("secondary_url"),
+                "country": country_info["country"],
+                "country_source": country_info["country_source"],
+                "bot_challenge": bool(res.get("bot_challenge")),
+                "auth_challenge": bool(res.get("auth_challenge")),
+                "region_blocked": bool(res.get("region_blocked")),
+                "latency": res.get("latency_ms"),
+                "reason": res.get("explanation"),
+                "availability": availability,
+                "connection": res.get("connection"),
+                "http_response_received": True,
+                "availability_confirmed": unlocked,
+                "unlocked": unlocked,
+            }
+
+        availability = res.get("availability")
+        if availability == Checker.AVAILABILITY_TIMEOUT:
+            status_str = "Тайм-аут"
+        elif availability == Checker.AVAILABILITY_CONNECTION_ERROR:
+            status_str = "Ошибка соединения"
+        elif availability == Checker.AVAILABILITY_REQUEST_ERROR:
+            status_str = "Ошибка запроса"
+        elif availability == Checker.AVAILABILITY_INVALID_CONFIG:
+            status_str = "Некорректная запись сервиса"
+        elif availability == Checker.AVAILABILITY_INTERNAL_ERROR:
+            status_str = "Внутренняя ошибка"
+        else:
+            status_str = "Ошибка соединения"
+
+        return {
+            "id": res.get("id"),
+            "name": res.get("name"),
+            "status": status_str,
+            "badge": "badge-danger",
+            "code": 0,
+            "latency": res.get("latency_ms"),
+            "country": country_info["country"],
+            "country_source": country_info["country_source"],
+            "error": res.get("error")
+            or res.get("explanation")
+            or "Ошибка соединения",
+            "availability": availability,
+            "connection": res.get("connection") or Checker.CONNECTION_ERROR,
+            "http_response_received": False,
+            "availability_confirmed": False,
+            "unlocked": False,
+            "region_blocked": False,
+        }
+
     def run_check(
         self,
         port: Optional[int] = None,
@@ -368,6 +532,145 @@ class Api:
             if checker is not None:
                 self._deactivate_checker(checker)
             self._release_emit_state(token)
+
+    def retest_service(
+        self,
+        service_id: str,
+        port: Optional[int] = None,
+        mode: str = "direct",
+        run_token: str = "",
+    ) -> Dict[str, Any]:
+        """Повторно проверяет один сервис, не затирая остальные строки.
+
+        Возвращает обновлённую строку и пересчитанную сводку. Глобальные
+        события запуска не отправляются: UI получает результат этого вызова
+        и обновляет только одну строку таблицы.
+        """
+        token = str(run_token or "")
+        if not isinstance(service_id, str) or not service_id.strip():
+            return {
+                "ok": False,
+                "run_id": token,
+                "error": "Не указан сервис для повторной проверки",
+            }
+        wanted_id = service_id.strip()
+        services = validated_services(config.SERVICES)
+        service_cfg = next(
+            (item for item in services if item["id"] == wanted_id), None
+        )
+        if service_cfg is None:
+            return {
+                "ok": False,
+                "run_id": token,
+                "error": f"Сервис {wanted_id!r} не найден в конфигурации",
+            }
+
+        checker: Optional[Checker] = None
+        target: Optional[Dict[str, Any]] = None
+        if not self._retest_lock.acquire(blocking=False):
+            return {
+                "ok": False,
+                "run_id": token,
+                "error": "Повторная проверка уже выполняется — дождитесь завершения",
+            }
+        with self._check_lock:
+            active_checker = self._active_checker
+        if active_checker is not None and not getattr(
+            active_checker, "closed", False
+        ):
+            self._retest_lock.release()
+            return {
+                "ok": False,
+                "run_id": token,
+                "error": "Проверка уже выполняется — дождитесь завершения",
+            }
+        with self._snapshot_lock:
+            self._snapshot_generation += 1
+            snapshot_generation = self._snapshot_generation
+        try:
+            _proxy_port, proxy_url, mode, target = self._prepare_target(port, mode)
+            logger.info(
+                "Точечная проверка сервиса %s: режим=%s, run=%s",
+                wanted_id,
+                target.get("mode_label"),
+                token or "—",
+            )
+            checker = Checker(mode=mode, proxy_url=proxy_url)
+            self._activate_checker(checker)
+            raw_res = checker.check_service(service_cfg)
+
+            route_country = None
+            if (
+                self._same_route_target(self._last_target, target)
+                and self._last_ip_info
+                and self._last_ip_info.get("success")
+            ):
+                route_country = self._last_ip_info.get("country")
+            formatted = self._format_service_result(raw_res, route_country)
+
+            with self._snapshot_lock:
+                previous = {
+                    item.get("id"): item for item in (self._last_results or [])
+                }
+                previous[wanted_id] = formatted
+                ordered = [
+                    previous[item["id"]]
+                    for item in services
+                    if item["id"] in previous
+                ]
+                summary = self._build_summary(
+                    self._last_ip_info or {},
+                    self._last_dns_info or {},
+                    ordered,
+                )
+                if self._snapshot_generation == snapshot_generation:
+                    self._last_results = ordered
+                    self._last_summary = summary
+            return {
+                "ok": True,
+                "run_id": token,
+                "service": formatted,
+                "summary": summary,
+                "target": target,
+            }
+        except Exception:
+            logger.exception(
+                "Точечная проверка сервиса %s не выполнена", wanted_id
+            )
+            return {
+                "ok": False,
+                "run_id": token,
+                "target": target,
+                "error": "Повторная проверка не выполнена — подробности в логе",
+            }
+        finally:
+            if checker is not None:
+                self._deactivate_checker(checker)
+            self._retest_lock.release()
+
+    @staticmethod
+    def _same_route_target(
+        previous: Optional[Dict[str, Any]], current: Optional[Dict[str, Any]]
+    ) -> bool:
+        """Относится ли прошлый прогон к тому же маршруту, что и текущий.
+
+        Страну egress-IP нельзя переносить на другой режим/порт: после
+        переключения Proxy↔Direct или смены порта без нового прогона она
+        была бы выдумкой. Если данных о прошлом маршруте нет (например,
+        _run_check вызван напрямую в тестах), считаем маршрут тем же.
+        """
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            return True
+        if previous.get("mode") != current.get("mode"):
+            return False
+        if current.get("mode") != "proxy":
+            return True
+        if previous.get("proxy_url") and current.get("proxy_url"):
+            return previous.get("proxy_url") == current.get("proxy_url")
+        return (
+            previous.get("host") == current.get("host")
+            and previous.get("port") == current.get("port")
+        )
 
     @staticmethod
     def _prepare_target(port, mode):
@@ -474,6 +777,9 @@ class Api:
         run_token: str,
         target: Optional[Dict[str, Any]] = None,
     ):
+        with self._snapshot_lock:
+            self._snapshot_generation += 1
+            snapshot_generation = self._snapshot_generation
         route_label = (
             target.get("proxy_label")
             if target and target.get("mode") == "proxy"
@@ -628,140 +934,13 @@ class Api:
         total = len(services)
         results_by_id = {}
         completed = 0
-
-        def format_result(res: dict) -> dict:
-            # Полный технический текст — только в лог, в UI уходит короткий error.
-            raw_error = res.get("raw_error")
-            if raw_error:
-                logger.warning(
-                    "Проверка %s (%s): %s",
-                    res.get("name") or res.get("id"),
-                    res.get("status_code", 0),
-                    raw_error,
-                )
-
-            # Страну сервиса показываем честно: приоритет у заголовка ответа
-            # сервиса, затем — страна IP-маршрута (ipinfo видит тот же
-            # исходящий IP). Если HTTP-ответ не получен, страну не выдумываем.
-            country_info = resolve_service_country(
-                res.get("country"),
-                ip_info.get("country") if ip_info.get("success") else None,
-                response_received=bool(res.get("http_response_received")),
-            )
-
-            if res.get("success"):
-                code = res.get("status_code")
-                availability = res.get("availability")
-                unlocked = bool(
-                    res.get("availability_confirmed", res.get("unlocked"))
-                )
-
-                # 2xx — единственный статус, подтверждающий доступность.
-                # Остальные ответы показываем отдельно, не выдавая их за
-                # успешный доступ и не называя 403 сетевой блокировкой.
-                if availability == Checker.AVAILABILITY_AVAILABLE:
-                    status_str = "Доступен"
-                    badge = "badge-success"
-                elif availability == Checker.AVAILABILITY_REDIRECT:
-                    status_str = f"Редирект (HTTP {code})"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_AUTH_REQUIRED:
-                    if res.get("auth_challenge"):
-                        # 401 — штатный запрос входа защищённой конечной
-                        # точкой (например, OpenAI API), а не сетевая ошибка.
-                        status_str = "Сервис отвечает, нужен вход (401)"
-                    else:
-                        status_str = "Требуется авторизация (401)"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_BOT_CHALLENGE:
-                    status_str = f"Антибот-проверка (HTTP {code})"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_REGION_BLOCKED:
-                    # Сервис сам сообщил в теле, что недоступен в стране:
-                    # HTTP-ответ получен, но доступность не подтверждена.
-                    status_str = f"Ограничено по региону (HTTP {code})"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_ACCESS_DENIED:
-                    if res.get("bot_challenge"):
-                        status_str = "Антибот-проверка (HTTP 403)"
-                    else:
-                        status_str = "Доступ запрещён сервисом (403)"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_NOT_FOUND:
-                    status_str = "Ресурс не найден (404)"
-                    badge = "badge-warning"
-                elif availability == Checker.AVAILABILITY_SERVER_ERROR:
-                    status_str = f"Ошибка сервера (HTTP {code})"
-                    badge = "badge-danger"
-                elif availability == Checker.AVAILABILITY_HTTP_ERROR:
-                    status_str = f"HTTP {code}"
-                    badge = "badge-warning"
-                elif code in (200, 204) or unlocked:
-                    status_str = "Доступен"
-                    badge = "badge-success"
-                elif code is None or code == 0:
-                    status_str = "Ошибка соединения"
-                    badge = "badge-danger"
-                else:
-                    status_str = f"Статус {code}"
-                    badge = "badge-warning"
-
-                return {
-                    "id": res.get("id"),
-                    "name": res.get("name"),
-                    "status": status_str,
-                    "badge": badge,
-                    "code": code if code is not None else 0,
-                    "primary_status_code": res.get("primary_status_code"),
-                    "fallback_url": res.get("fallback_url"),
-                    "country": country_info["country"],
-                    "country_source": country_info["country_source"],
-                    "bot_challenge": bool(res.get("bot_challenge")),
-                    "auth_challenge": bool(res.get("auth_challenge")),
-                    "region_blocked": bool(res.get("region_blocked")),
-                    "latency": res.get("latency_ms"),
-                    "reason": res.get("explanation"),
-                    "availability": availability,
-                    "connection": res.get("connection"),
-                    "http_response_received": True,
-                    "availability_confirmed": unlocked,
-                    "unlocked": unlocked,
-                }
-
-            availability = res.get("availability")
-            if availability == Checker.AVAILABILITY_TIMEOUT:
-                status_str = "Тайм-аут"
-            elif availability == Checker.AVAILABILITY_CONNECTION_ERROR:
-                status_str = "Ошибка соединения"
-            elif availability == Checker.AVAILABILITY_REQUEST_ERROR:
-                status_str = "Ошибка запроса"
-            elif availability == Checker.AVAILABILITY_INVALID_CONFIG:
-                status_str = "Некорректная запись сервиса"
-            elif availability == Checker.AVAILABILITY_INTERNAL_ERROR:
-                status_str = "Внутренняя ошибка"
-            else:
-                status_str = "Ошибка соединения"
-
-            return {
-                "id": res.get("id"),
-                "name": res.get("name"),
-                "status": status_str,
-                "badge": "badge-danger",
-                "code": 0,
-                "latency": res.get("latency_ms"),
-                "country": country_info["country"],
-                "country_source": country_info["country_source"],
-                "error": res.get("error") or res.get("explanation") or "Ошибка соединения",
-                "availability": availability,
-                "connection": res.get("connection") or Checker.CONNECTION_ERROR,
-                "http_response_received": False,
-                "availability_confirmed": False,
-                "unlocked": False,
-                "region_blocked": False,
-            }
+        # Страна маршрута — честный фолбэк, если сервис сам не сообщил страну.
+        route_country = ip_info.get("country") if ip_info.get("success") else None
 
         if total > 0:
-            with ThreadPoolExecutor(max_workers=min(6, total)) as pool:
+            with ThreadPoolExecutor(
+                max_workers=min(SERVICE_MAX_WORKERS, total)
+            ) as pool:
                 futures = {pool.submit(checker.check_service, cfg): cfg for cfg in services}
                 for future in as_completed(futures):
                     cfg = futures[future]
@@ -791,7 +970,7 @@ class Api:
                             "raw_error": f"{type(e).__name__}: {e}",
                         }
 
-                    formatted = format_result(raw_res)
+                    formatted = self._format_service_result(raw_res, route_country)
                     results_by_id[formatted["id"]] = formatted
                     completed += 1
                     progress_pct = 40 + int(60 * (completed / total))
@@ -811,7 +990,16 @@ class Api:
         ]
 
         summary = self._build_summary(ip_info, dns_info, ordered_results)
-        self._last_summary = summary
+        # Снимок полного прогона нужен точечному ретесту: он обновляет одну
+        # строку и пересчитывает сводку по остальным, не затирая их. Если за
+        # время прогона стартовал более новый ретест/прогон, устаревший
+        # снимок не записываем.
+        with self._snapshot_lock:
+            if self._snapshot_generation == snapshot_generation:
+                self._last_summary = summary
+                self._last_ip_info = ip_info
+                self._last_dns_info = dns_info
+                self._last_results = ordered_results
         logger.info(
             "Проверка завершена: %s (прокси: %s)",
             summary.get("detail"),

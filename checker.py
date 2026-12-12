@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import html
 import ipaddress
 import logging
@@ -346,6 +347,10 @@ class Checker:
     DEFAULT_MAX_RESPONSE_BYTES = 1024 * 1024
     BODY_CHUNK_SIZE = 64 * 1024
 
+    # Массовая проверка сервисов выполняется конкурентно ограниченным пулом:
+    # это ускоряет прогон, но не открывает десятки соединений разом.
+    SERVICE_MAX_WORKERS = 6
+
     # Браузерные заголовки для проверки страниц сервисов: часть сайтов
     # отвечает иначе на «голый» requests. Заголовки не обходят защиту, но
     # убирают ложные отказы, вызванные неполным клиентским запросом.
@@ -359,7 +364,7 @@ class Checker:
             "text/html,application/xhtml+xml,application/xml;q=0.9,"
             "image/avif,image/webp,*/*;q=0.8"
         ),
-        "Accept-Language": "en-US,en;q=0.9,ru;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
         "Upgrade-Insecure-Requests": "1",
     }
 
@@ -438,6 +443,9 @@ class Checker:
     # Сервис сообщил в теле ответа, что недоступен в стране клиента. HTTP
     # может быть успешным, но доступность продукта не подтверждена.
     AVAILABILITY_REGION_BLOCKED = "region_blocked"
+    # Сервер ограничил частоту запросов: HTTP-ответ получен, но доступность
+    # продукта это не подтверждает и не доказывает геоблок.
+    AVAILABILITY_RATE_LIMITED = "rate_limited"
     AVAILABILITY_NOT_FOUND = "not_found"
     AVAILABILITY_SERVER_ERROR = "server_error"
     AVAILABILITY_HTTP_ERROR = "http_error"
@@ -1522,6 +1530,40 @@ class Checker:
         return any(marker in snippet for marker in cls.AUTH_CHALLENGE_BODY_MARKERS)
 
     @classmethod
+    def _body_decoded_texts(cls, response: Any) -> List[str]:
+        """Декодирует уже прочитанное тело без снятия разметки.
+
+        Нужен для ``country_regex``: код страны часто лежит в JSON внутри
+        ``<script>``, который вырезается при поиске видимых текстовых
+        маркеров. Дополнительных запросов и чтения нет: используется только
+        ``response._content``, уже ограниченный лимитом тела.
+        """
+        content = getattr(response, "_content", None)
+        if isinstance(content, str):
+            texts = [content]
+        elif isinstance(content, (bytes, bytearray)):
+            raw = bytes(content)
+            texts = [raw.decode("utf-8", "ignore")]
+            encoding = getattr(response, "encoding", None)
+            if isinstance(encoding, str) and encoding.strip():
+                normalized_encoding = encoding.strip().lower().replace("_", "-")
+                if normalized_encoding not in ("utf-8", "utf8"):
+                    try:
+                        texts.append(raw.decode(encoding, "ignore"))
+                    except (LookupError, TypeError):
+                        logger.debug(
+                            "Неизвестная кодировка ответа %r", encoding
+                        )
+        else:
+            return []
+
+        variants: List[str] = []
+        for text in texts:
+            if text and text not in variants:
+                variants.append(text)
+        return variants
+
+    @classmethod
     def _body_text_variants(cls, response: Any) -> List[str]:
         """Нормализует уже прочитанное тело для поиска текстовых маркеров.
 
@@ -1534,29 +1576,8 @@ class Checker:
         пробелы/переносы нормализуются. Битый или обрезанный HTML не
         вызывает исключений.
         """
-        content = getattr(response, "_content", None)
-        if isinstance(content, str):
-            variants = [content]
-        elif isinstance(content, (bytes, bytearray)):
-            raw = bytes(content)
-            variants = [raw.decode("utf-8", "ignore")]
-            encoding = getattr(response, "encoding", None)
-            if isinstance(encoding, str) and encoding.strip():
-                normalized_encoding = encoding.strip().lower().replace("_", "-")
-                if normalized_encoding not in ("utf-8", "utf8"):
-                    try:
-                        variants.append(raw.decode(encoding, "ignore"))
-                    except (LookupError, TypeError):
-                        logger.debug(
-                            "Неизвестная кодировка ответа %r", encoding
-                        )
-        else:
-            return []
-
         texts: List[str] = []
-        for text in variants:
-            if not text:
-                continue
+        for text in cls._body_decoded_texts(response):
             normalized = cls._normalize_marker_text(text)
             if normalized and normalized not in texts:
                 texts.append(normalized)
@@ -1589,6 +1610,145 @@ class Checker:
                 return True
         return False
 
+    @staticmethod
+    def _patterns(patterns: Any) -> List[str]:
+        """Нормализует декларативные подстроки из конфига сервиса."""
+        if not isinstance(patterns, (list, tuple)):
+            return []
+        needles: List[str] = []
+        for pattern in patterns:
+            if not isinstance(pattern, str):
+                continue
+            text = pattern.strip().casefold()
+            if text and text not in needles:
+                needles.append(text)
+        return needles
+
+    @classmethod
+    def _service_url_blocked(cls, response: Any, patterns: Any) -> bool:
+        """Совпала ли подстрока с конечным URL или адресом редиректа.
+
+        ``requests`` при ``allow_redirects=True`` оставляет цепочку в
+        ``response.history``, а конечный адрес — в ``response.url``. Геоблок
+        вроде Netflix ``/unavailable`` виден именно там, даже если сервер
+        штатно ответил 200 HTML-страницей.
+        """
+        needles = cls._patterns(patterns)
+        if not needles:
+            return False
+
+        urls: List[str] = []
+        final_url = getattr(response, "url", None)
+        if isinstance(final_url, str) and final_url:
+            urls.append(final_url)
+        history = getattr(response, "history", None)
+        if isinstance(history, (list, tuple)):
+            for previous in history:
+                url = getattr(previous, "url", None)
+                if isinstance(url, str) and url:
+                    urls.append(url)
+        return any(needle in url.casefold() for url in urls for needle in needles)
+
+    @classmethod
+    def _service_body_blocked(cls, response: Any, patterns: Any) -> bool:
+        """Найдена ли в теле декларативная фраза геоблока.
+
+        Использует уже прочитанное и ограниченное лимитом тело, поэтому
+        поиск маркера не скачивает лишние мегабайты. Фразы с пробелами
+        ищутся только в видимом тексте (чтобы строка i18n в JS-бандле не
+        давала ложный геоблок), а технические токены без пробелов — и в
+        сыром теле: так находятся ``"code":-10403``, id/класс
+        ``app-unavailable-in-region`` и подобные маркеры.
+        """
+        needles = cls._patterns(patterns)
+        if not needles:
+            return False
+
+        phrase_needles = [
+            needle for needle in needles if any(char.isspace() for char in needle)
+        ]
+        technical_needles = [
+            needle
+            for needle in needles
+            if not any(char.isspace() for char in needle)
+        ]
+
+        if technical_needles:
+            for text in cls._body_decoded_texts(response):
+                lowered = text.casefold()
+                if any(needle in lowered for needle in technical_needles):
+                    return True
+
+        if phrase_needles:
+            for text in cls._body_text_variants(response):
+                if any(needle in text for needle in phrase_needles):
+                    return True
+        return False
+
+    @classmethod
+    def _service_region_blocked(cls, response: Any, service: Any) -> bool:
+        """Все признаки геоблока сервиса: общие фразы, URL и тело правил."""
+        if cls._region_unavailable_in_body(response):
+            return True
+        if not isinstance(service, Mapping):
+            return False
+        return cls._service_url_blocked(
+            response, service.get("blocked_url_patterns")
+        ) or cls._service_body_blocked(
+            response, service.get("blocked_body_patterns")
+        )
+
+    @classmethod
+    def _country_from_body_regex(cls, response: Any, pattern: Any) -> Optional[str]:
+        """ISO-код страны из тела ответа по декларативному выражению.
+
+        Ищет по сырому декодированному телу (включая JSON внутри
+        ``<script>``), но только в пределах уже прочитанного лимита. Первая
+        валидная группа нормализуется тем же правилом, что и заголовки:
+        служебные ``XX``/``T1`` страной не считаются.
+        """
+        if not isinstance(pattern, str) or not pattern.strip():
+            return None
+        try:
+            compiled = re.compile(pattern, re.IGNORECASE)
+        except re.error:
+            logger.warning("Некорректное country_regex пропущено: %r", pattern)
+            return None
+        for text in cls._body_decoded_texts(response):
+            match = compiled.search(text)
+            if not match:
+                continue
+            for group in match.groups():
+                code = normalize_country_code(group)
+                if code:
+                    return code
+        return None
+
+    @classmethod
+    def _service_country_from_response(
+        cls, response: Any, country_regex: Any = None
+    ) -> Optional[str]:
+        """Страна сервиса: заголовок ответа/редиректа, затем тело по regex."""
+        code = service_country_from_headers(getattr(response, "headers", None))
+        if code:
+            return code
+
+        history = getattr(response, "history", None)
+        if isinstance(history, (list, tuple)):
+            for previous in reversed(history):
+                code = service_country_from_headers(
+                    getattr(previous, "headers", None)
+                )
+                if code:
+                    return code
+
+        return cls._country_from_body_regex(response, country_regex)
+
+    @staticmethod
+    def _service_probe_url(service: Dict[str, Any]) -> str:
+        """Целевой URL проверки: probe_url, иначе обязательный url."""
+        return service.get("probe_url") or service["url"]
+
     @classmethod
     def _service_headers(cls) -> Dict[str, str]:
         """Копия браузерных заголовков: requests не должен менять словарь класса."""
@@ -1607,6 +1767,8 @@ class Checker:
             return "403"
         if status_code == 404:
             return "404"
+        if status_code == 429:
+            return "429"
         if 500 <= status_code < 600:
             return "5xx"
         if 400 <= status_code < 500:
@@ -1789,6 +1951,18 @@ class Checker:
                 "Получен HTTP 404 — сервер ответил, но запрошенный "
                 f"ресурс/путь не найден{expected_note}"
             )
+        elif group == "429":
+            availability = cls.AVAILABILITY_RATE_LIMITED
+            confirmed = False
+            explanation = (
+                "HTTP 429 — сервер ограничил частоту запросов; "
+                "доступность сервиса не подтверждена"
+            )
+            evidence = (
+                "Получен HTTP 429 — ответ сервера получен, но это "
+                "ограничение запросов, а не подтверждение доступа "
+                f"и не признак геоблока{expected_note}"
+            )
         elif group == "5xx":
             availability = cls.AVAILABILITY_SERVER_ERROR
             confirmed = False
@@ -1884,15 +2058,15 @@ class Checker:
                 auth_challenge=(
                     status_code == 401 and self._is_auth_challenge(response)
                 ),
-                region_blocked=self._region_unavailable_in_body(response),
+                region_blocked=self._service_region_blocked(response, service),
             )
             if classification["availability"] == self.AVAILABILITY_AVAILABLE:
                 return {
                     "url": fallback_url,
                     "status_code": status_code,
                     "classification": classification,
-                    "country": service_country_from_headers(
-                        getattr(response, "headers", None)
+                    "country": self._service_country_from_response(
+                        response, service.get("country_regex")
                     ),
                     "latency_ms": self._latency_ms(start_time),
                 }
@@ -1904,6 +2078,69 @@ class Checker:
                 classification["availability"],
             )
         return None
+
+    def _probe_secondary_url(
+        self, service: Dict[str, Any], proxies: Optional[Dict[str, str]]
+    ) -> Optional[Dict[str, Any]]:
+        """Проверяет второй целевой URL (например, полный каталог Netflix).
+
+        Нужен, чтобы отличить полный доступ от Originals-only: основной
+        адрес может ответить 200, а обычный титул каталога — 404/страницей
+        недоступности. Сетевые ошибки второго запроса не отменяют уже
+        полученный основной ответ: они только логируются.
+        """
+        secondary_url = service.get("secondary_url")
+        if not isinstance(secondary_url, str) or not secondary_url.strip():
+            return None
+
+        start_time = time.monotonic()
+        try:
+            response = self._request(
+                "GET",
+                secondary_url,
+                proxies=proxies,
+                timeout=self._timeout(),
+                headers=self._service_headers(),
+                allow_redirects=True,
+            )
+        except requests.RequestException as exc:
+            logger.debug(
+                "Второй URL %s для %s недоступен: %s",
+                secondary_url,
+                service["id"],
+                self._raw_error(exc),
+            )
+            return None
+        except Exception:
+            logger.debug(
+                "Проверка второго URL %s для %s завершилась ошибкой",
+                secondary_url,
+                service["id"],
+                exc_info=True,
+            )
+            return None
+
+        status_code = response.status_code
+        classification = self._classify_http_response(
+            status_code,
+            service["expected_statuses"],
+            bot_challenge=self._is_bot_challenge(
+                response, strict=200 <= status_code < 300
+            ),
+            auth_challenge=(
+                status_code == 401 and self._is_auth_challenge(response)
+            ),
+            region_blocked=self._service_region_blocked(response, service),
+        )
+        return {
+            "url": secondary_url,
+            "status_code": status_code,
+            "classification": classification,
+            "country": self._service_country_from_response(
+                response, service.get("country_regex")
+            ),
+            "latency_ms": self._latency_ms(start_time),
+        }
 
     def check_service(self, service_cfg: Dict[str, Any]) -> Dict[str, Any]:
         """Проверяет сервис и разделяет сеть, HTTP-ответ и доступность.
@@ -1950,7 +2187,7 @@ class Checker:
             }
 
         proxies = self._get_proxies()
-        url = service["url"]
+        url = self._service_probe_url(service)
         method = service["method"]
         expected_statuses = service["expected_statuses"]
 
@@ -1971,7 +2208,7 @@ class Checker:
             primary_auth_challenge = (
                 primary_status_code == 401 and self._is_auth_challenge(response)
             )
-            primary_region_blocked = self._region_unavailable_in_body(response)
+            primary_region_blocked = self._service_region_blocked(response, service)
             classification = self._classify_http_response(
                 primary_status_code,
                 expected_statuses,
@@ -1981,11 +2218,13 @@ class Checker:
             )
             status_code = primary_status_code
             fallback_url = None
-            # Страну сервиса берём только из явного заголовка ответа; если
-            # заголовка нет, main.py честно подставит страну IP-маршрута
-            # с пометкой источника (или оставит пусто).
-            service_country = service_country_from_headers(
-                getattr(response, "headers", None)
+            secondary_status_code = None
+            secondary_url_checked = None
+            # Страну сервиса берём из заголовка ответа/редиректа или из тела
+            # по country_regex; если данных нет, main.py честно подставит
+            # страну IP-маршрута с пометкой источника (или оставит пусто).
+            service_country = self._service_country_from_response(
+                response, service.get("country_regex")
             )
 
             # 403 часто означает антибот-проверку Cloudflare, а не блокировку
@@ -2017,6 +2256,63 @@ class Checker:
                         "доступность подтверждена"
                     )
 
+            # Второй URL уточняет полноту доступа (Netflix Originals против
+            # полного каталога). Проверяем его только после подтверждённого
+            # основного ответа; 404/геоблок второго адреса честно означает
+            # ограниченный каталог, а не полную доступность.
+            if classification["availability"] == self.AVAILABILITY_AVAILABLE:
+                secondary = self._probe_secondary_url(service, proxies)
+                if secondary is not None:
+                    secondary_status_code = secondary["status_code"]
+                    secondary_url_checked = secondary["url"]
+                    if service_country is None:
+                        service_country = secondary.get("country")
+                    secondary_availability = secondary["classification"][
+                        "availability"
+                    ]
+                    if secondary_availability == self.AVAILABILITY_AVAILABLE:
+                        classification["evidence"] = (
+                            f"{classification['evidence']}; второй URL "
+                            f"{secondary_url_checked}: HTTP "
+                            f"{secondary_status_code} — полный доступ подтверждён"
+                        )
+                    elif secondary_availability in (
+                        self.AVAILABILITY_REGION_BLOCKED,
+                        self.AVAILABILITY_NOT_FOUND,
+                    ):
+                        classification = dict(classification)
+                        classification.update(
+                            {
+                                "availability": self.AVAILABILITY_REGION_BLOCKED,
+                                "availability_confirmed": False,
+                                "region_blocked": True,
+                                "explanation": (
+                                    "Доступ ограничен по региону: основной "
+                                    f"URL ответил HTTP {status_code}, но полный "
+                                    f"каталог — HTTP {secondary_status_code}; "
+                                    "полная доступность не подтверждена"
+                                ),
+                                "evidence": (
+                                    f"Основной URL {url}: HTTP {status_code}; "
+                                    f"второй URL {secondary_url_checked}: HTTP "
+                                    f"{secondary_status_code} — полный каталог "
+                                    "недоступен, это признак регионального "
+                                    "ограничения, а не полного доступа"
+                                ),
+                            }
+                        )
+                    else:
+                        # Второй адрес не подтвердил и не опроверг доступ
+                        # (например, 403/5xx): основной 2xx остаётся фактом,
+                        # но полноту каталога не заявляем.
+                        classification["evidence"] = (
+                            f"{classification['evidence']}; второй URL "
+                            f"{secondary_url_checked}: HTTP "
+                            f"{secondary_status_code} "
+                            f"({secondary_availability}) — полный доступ "
+                            "не подтверждён"
+                        )
+
             latency = self._latency_ms(start_time)
 
             logger.debug(
@@ -2035,6 +2331,8 @@ class Checker:
                 "status_code": status_code,
                 "primary_status_code": primary_status_code,
                 "fallback_url": fallback_url,
+                "secondary_status_code": secondary_status_code,
+                "secondary_url": secondary_url_checked,
                 "country": service_country,
                 "country_source": "service" if service_country else None,
                 "bot_challenge": bool(
@@ -2113,7 +2411,28 @@ class Checker:
             }
 
     def check_all_services(self) -> List[Dict[str, Any]]:
-        return [
-            self.check_service(service_cfg)
-            for service_cfg in validated_services(config.SERVICES)
-        ]
+        """Проверяет все корректные сервисы конкурентно, сохраняя порядок.
+
+        Пул ограничен SERVICE_MAX_WORKERS: прогон заметно быстрее
+        последовательного, но не открывает соединения ко всем сервисам
+        одновременно. Порядок результатов повторяет порядок SERVICES, чтобы
+        таблица в UI не «прыгала» между запусками.
+        """
+        services = validated_services(config.SERVICES)
+        total = len(services)
+        if total == 0:
+            return []
+        if total == 1:
+            return [self.check_service(services[0])]
+
+        results: List[Optional[Dict[str, Any]]] = [None] * total
+        workers = min(self.SERVICE_MAX_WORKERS, total)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {
+                pool.submit(self.check_service, service_cfg): index
+                for index, service_cfg in enumerate(services)
+            }
+            for future in as_completed(futures):
+                index = futures[future]
+                results[index] = future.result()
+        return [item for item in results if item is not None]

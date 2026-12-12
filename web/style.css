@@ -1264,6 +1264,58 @@ input[type="number"] {
     background: rgba(255, 255, 255, 0.025);
 }
 
+.retest-col,
+.services-table td.retest-cell {
+    text-align: center;
+}
+
+.services-table td.retest-cell {
+    padding: 4px 6px;
+}
+
+.retest-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-3);
+    font-size: 14px;
+    line-height: 1;
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+
+.retest-btn:hover:not(:disabled) {
+    color: var(--text);
+    border-color: var(--border-hover);
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.retest-btn:focus-visible {
+    outline: 2px solid var(--info);
+    outline-offset: 1px;
+}
+
+.retest-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.retest-btn.is-busy {
+    color: var(--warn);
+    border-color: var(--warn);
+    animation: retest-spin 0.9s linear infinite;
+}
+
+@keyframes retest-spin {
+    to { transform: rotate(360deg); }
+}
+
 .services-table td .cell-details {
     max-height: calc(1.45em * 2);
     overflow: hidden;

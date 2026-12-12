@@ -99,7 +99,7 @@ function formatCountryBadge(service) {
     const title = source === 'route'
         ? `Страна egress-IP по данным ipinfo: ${code} (сервис страну не сообщил)`
         : source === 'service'
-            ? `Страна, которую видит сервис: ${code} (по заголовку ответа сервиса)`
+            ? `Страна, которую видит сервис: ${code} (по заголовку/редиректу/телу ответа сервиса)`
             : `Страна, которую видит сервис: ${code}`;
     return {
         text: code,
@@ -111,6 +111,20 @@ function formatCountryBadge(service) {
     };
 }
 
+// Точечный ретест и потоковые события обновляют только одну строку:
+// остальные результаты (включая страну и ошибки) должны сохраниться как есть.
+function replaceServiceResult(services, service) {
+    const list = Array.isArray(services) ? services.slice() : [];
+    if (!service || !service.id) return list;
+    const index = list.findIndex((item) => item && item.id === service.id);
+    if (index >= 0) {
+        list[index] = service;
+    } else {
+        list.push(service);
+    }
+    return list;
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         PROXY_PORT_MIN,
@@ -119,7 +133,8 @@ if (typeof module !== 'undefined' && module.exports) {
         normalizeCheckMode,
         formatHttpStatus,
         normalizeCountryCode,
-        formatCountryBadge
+        formatCountryBadge,
+        replaceServiceResult
     };
 }
 
@@ -141,6 +156,8 @@ onReady(() => {
         services: [],
         filterQuery: '',
         renderScheduled: false,
+        // id сервисов, которые сейчас перепроверяются точечно (↻).
+        retesting: new Set(),
         // Токен текущего запуска: защищает от опоздавших событий прошлой проверки.
         runToken: null,
         // Настройки из бэкенда, явность выбора порта и последний маршрут.
@@ -279,7 +296,32 @@ onReady(() => {
                         { id: 'youtube', name: 'YouTube', status: 'Доступен', code: 200, latency: 52, reason: 'OK' }
                     ]
                 };
-            }
+            },
+            retest_service: async (serviceId) => ({
+                ok: true,
+                service: {
+                    id: serviceId,
+                    name: serviceId,
+                    status: 'Доступен',
+                    badge: 'badge-success',
+                    code: 200,
+                    latency: Math.floor(Math.random() * 80) + 20,
+                    reason: 'Browser mode: демонстрационный повторный ответ',
+                    availability: 'available',
+                    availability_confirmed: true,
+                    unlocked: true,
+                    country: 'DE',
+                    country_source: 'route'
+                },
+                summary: {
+                    level: 'ok',
+                    title: 'Проверка успешно завершена',
+                    message: 'Проверка успешно завершена',
+                    detail: 'Все проверки прошли успешно',
+                    errors: [],
+                    warnings: []
+                }
+            })
         };
     }
 
@@ -856,7 +898,7 @@ onReady(() => {
         if (filtered.length === 0) {
             elements.servicesTbody.innerHTML = `
                 <tr>
-                    <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 24px;">
+                    <td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">
                         Сервисы не найдены или проверка ещё не запускалась
                     </td>
                 </tr>
@@ -875,6 +917,8 @@ onReady(() => {
             // подтвердил резервный URL. Показываем оба кода, чтобы не скрывать
             // фактический ответ основного адреса.
             const httpStatus = formatHttpStatus(s);
+            const retestBusy = state.retesting.has(s.id);
+            const retestDisabled = state.isRunning || state.retesting.size > 0;
 
             return `
                 <tr>
@@ -894,6 +938,9 @@ onReady(() => {
                     <td class="mono"${httpStatus.title ? ` title="${escapeHtml(httpStatus.title)}"` : ''}>${escapeHtml(httpStatus.text)}</td>
                     <td class="mono">${escapeHtml(latencyText)}</td>
                     <td><div class="cell-details" title="${escapeHtml(detailText)}">${escapeHtml(detailText)}</div></td>
+                    <td class="retest-cell">
+                        <button type="button" class="retest-btn${retestBusy ? ' is-busy' : ''}" data-retest-id="${escapeHtml(s.id)}" title="Повторить проверку этого сервиса" aria-label="Повторить проверку ${escapeHtml(s.name || s.id)}" aria-busy="${retestBusy ? 'true' : 'false'}"${retestDisabled ? ' disabled' : ''}>↻</button>
+                    </td>
                 </tr>
             `;
         }).join('');
@@ -908,9 +955,9 @@ onReady(() => {
     function showSkeleton() {
         if (!elements.servicesTbody) return;
         elements.servicesTbody.innerHTML = `
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-90"></div></td></tr>
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-70"></div></td></tr>
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-60"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-80"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-90"></div></td><td><div class="skeleton-bar w-30"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-30"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-60"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-30"></div></td></tr>
         `;
     }
 
@@ -953,12 +1000,7 @@ onReady(() => {
         const detail = e.detail || {};
         if (isStaleRun(detail)) return;
         if (detail.service) {
-            const idx = state.services.findIndex((s) => s.id === detail.service.id);
-            if (idx >= 0) {
-                state.services[idx] = detail.service;
-            } else {
-                state.services.push(detail.service);
-            }
+            state.services = replaceServiceResult(state.services, detail.service);
             scheduleRenderServices();
         }
         if (detail.progress !== undefined) {
@@ -1051,8 +1093,67 @@ onReady(() => {
         }
     });
 
+    async function retestService(serviceId) {
+        if (!serviceId || state.isRunning || state.retesting.has(serviceId)) return;
+        syncApi();
+
+        if (!api || typeof api.retest_service !== 'function') {
+            showAlert(
+                'warning',
+                'Повторная проверка недоступна',
+                'Откройте приложение LOCK.IN: в браузере сетевые проверки не выполняются.'
+            );
+            return;
+        }
+
+        const portCheck = validateProxyPort(elements.proxyPort?.value);
+        const portError = portCheck.error || (portCheck.auto ? state.portError : null);
+        if (portError) {
+            setStatus(portError, 'error');
+            showAlert('error', 'Некорректный порт прокси', portError);
+            return;
+        }
+
+        const current = state.services.find((s) => s && s.id === serviceId);
+        const name = (current && current.name) || serviceId;
+        const runToken = `retest-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        const port = portCheck.auto ? null : portCheck.port;
+        const mode = normalizeCheckMode(state.mode);
+
+        state.retesting.add(serviceId);
+        scheduleRenderServices();
+        setStatus(`Повторная проверка: ${name}...`, 'active');
+
+        try {
+            const res = await api.retest_service(serviceId, port, mode, runToken);
+            if (!res || res.ok === false || !res.service) {
+                throw new Error((res && res.error) || 'Пустой ответ от бэкенда');
+            }
+            // Обновляем только эту строку: остальные результаты не трогаем.
+            state.services = replaceServiceResult(state.services, res.service);
+            renderServicesNow();
+            if (res.target) applyServerTarget(res.target);
+            if (res.summary) applySummary(res.summary);
+            const level = res.summary && res.summary.level;
+            const statusType = level === 'error' ? 'error' : (level === 'warning' ? 'active' : 'success');
+            setStatus(`Сервис ${res.service.name || name} перепроверен`, statusType);
+        } catch (err) {
+            console.error(err);
+            const message = (err && (err.message || String(err))) || 'Ошибка связи';
+            showAlert('error', 'Повторная проверка не выполнена', message);
+            setStatus(`Ошибка повторной проверки: ${message}`, 'error');
+        } finally {
+            state.retesting.delete(serviceId);
+            scheduleRenderServices();
+        }
+    }
+
     async function runCheck() {
         if (state.isRunning) return;
+        if (state.retesting.size > 0) {
+            setStatus('Дождитесь завершения точечной проверки сервиса', 'active');
+            return;
+        }
         syncApi();
 
         const portCheck = validateProxyPort(elements.proxyPort?.value);
@@ -1108,6 +1209,9 @@ onReady(() => {
             } catch (cancelErr) {
                 console.warn('Не удалось остановить проверку:', cancelErr);
             }
+            // Кнопки ↻ были отрисованы с disabled, пока шёл прогон:
+            // перерисовываем таблицу уже после снятия флага.
+            scheduleRenderServices();
         }, CHECK_TIMEOUT_MS);
 
         try {
@@ -1176,6 +1280,9 @@ onReady(() => {
             if (state.runToken === runToken) {
                 state.isRunning = false;
                 if (elements.runBtn) elements.runBtn.disabled = false;
+                // Финальный рендер в try/catch выполняется, пока isRunning
+                // ещё true, поэтому кнопки ↻ могли остаться disabled.
+                scheduleRenderServices();
             }
         }
     }
@@ -1188,6 +1295,14 @@ onReady(() => {
         elements.serviceSearch.addEventListener('input', (e) => {
             state.filterQuery = e.target.value || '';
             scheduleRenderServices();
+        });
+    }
+
+    if (elements.servicesTbody) {
+        elements.servicesTbody.addEventListener('click', (e) => {
+            const button = e.target.closest('button[data-retest-id]');
+            if (!button || !elements.servicesTbody.contains(button)) return;
+            retestService(button.dataset.retestId);
         });
     }
 
