@@ -7,7 +7,7 @@ from urllib.parse import urlparse
 logger = logging.getLogger("lockin.config")
 
 # Версия приложения видна в отчёте диагностики и в логе.
-_APP_VERSION = "1.2"
+_APP_VERSION = "1.3"
 
 # Happ по умолчанию слушает 10809; поэтому этот порт — основной.
 _DEFAULT_PROXY_PORT = 10809

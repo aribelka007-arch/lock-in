@@ -36,6 +36,36 @@ _UNKNOWN_REGION_VALUES = {
 }
 
 
+# Заголовки, которыми CDN/сервис сообщает страну клиента (ISO 3166-1
+# alpha-2). Список намеренно короткий: страну показываем только по явному
+# заголовку сервиса, а не по догадке из произвольного поля ответа.
+SERVICE_COUNTRY_HEADERS = (
+    "cf-ipcountry",
+    "x-vercel-ip-country",
+    "x-country-code",
+    "x-ip-country",
+    "x-ip-country-code",
+    "x-geo-country",
+    "x-geoip-country-code",
+    "x-client-country",
+    "x-country",
+)
+
+# Значения, которые встречаются в этих заголовках, но страной не являются:
+# Cloudflare отдаёт XX/T1, MaxMind — служебные A1/A2/O1, EU/UN — объединения.
+_UNKNOWN_COUNTRY_CODES = {
+    "XX",
+    "T1",
+    "ZZ",
+    "AP",
+    "A1",
+    "A2",
+    "O1",
+    "EU",
+    "UN",
+}
+
+
 def _region_text(value: Any) -> Optional[str]:
     """Приводит поле региона к строке, отбрасывая пустые и «неизвестные» значения."""
     if value is None or isinstance(value, bool):
@@ -48,6 +78,74 @@ def _region_text(value: Any) -> Optional[str]:
     if not text or text.lower() in _UNKNOWN_REGION_VALUES:
         return None
     return text
+
+
+def normalize_country_code(value: Any) -> Optional[str]:
+    """Приводит значение к ISO 3166-1 alpha-2 или возвращает ``None``.
+
+    Страну считаем известной только при двух ASCII-буквах: длинные названия
+    («Germany»), трёхбуквенные коды и служебные маркеры (``XX``, ``T1``)
+    не угадываются и не превращаются в выдуманный код.
+    """
+    text = _region_text(value)
+    if not text:
+        return None
+    # Проверяем исходную строку до upper(): иначе, например, «ß» станет «SS».
+    if len(text) != 2 or not text.isascii() or not text.isalpha():
+        return None
+    code = text.upper()
+    if code in _UNKNOWN_COUNTRY_CODES:
+        return None
+    return code
+
+
+def service_country_from_headers(headers: Any) -> Optional[str]:
+    """Страна клиента из заголовков ответа сервиса (если сервис её сообщил).
+
+    CDN вроде Cloudflare добавляют ``cf-ipcountry``, Vercel —
+    ``x-vercel-ip-country``. Порядок проверки фиксирован: первый валидный
+    заголовок выигрывает, невалидные значения пропускаются.
+    """
+    if not isinstance(headers, Mapping):
+        return None
+    try:
+        lowered = {
+            str(name).strip().lower(): value for name, value in headers.items()
+        }
+    except Exception:
+        return None
+    for name in SERVICE_COUNTRY_HEADERS:
+        if name not in lowered:
+            continue
+        code = normalize_country_code(lowered[name])
+        if code:
+            return code
+    return None
+
+
+def resolve_service_country(
+    reported: Any,
+    route_country: Any,
+    response_received: bool = True,
+) -> Dict[str, Optional[str]]:
+    """Определяет страну сервиса и честно помечает источник.
+
+    * ``service`` — страну сообщил сам сервис заголовком ответа;
+    * ``route`` — сервис страну не сообщил, показана страна egress-IP по
+      данным ipinfo.io; обычно это тот же маршрут, что и у сервисов, но при
+      rule-based маршрутизации узлы могут различаться;
+    * ``None`` — данных нет. Если HTTP-ответ не получен, страну не
+      подставляем: сервис не видел запрос, и это была бы выдумка.
+    """
+    if not response_received:
+        return {"country": None, "country_source": None}
+    code = normalize_country_code(reported)
+    if code:
+        return {"country": code, "country_source": "service"}
+    route_code = normalize_country_code(route_country)
+    if route_code:
+        return {"country": route_code, "country_source": "route"}
+    return {"country": None, "country_source": None}
 
 
 def parse_provider(value: Any) -> Optional[Dict[str, Optional[str]]]:
@@ -1672,6 +1770,9 @@ class Checker:
                     "url": fallback_url,
                     "status_code": status_code,
                     "classification": classification,
+                    "country": service_country_from_headers(
+                        getattr(response, "headers", None)
+                    ),
                     "latency_ms": self._latency_ms(start_time),
                 }
             logger.debug(
@@ -1714,6 +1815,8 @@ class Checker:
                 "connection": self.CONNECTION_NOT_CHECKED,
                 "connection_ok": False,
                 "http_response_received": False,
+                "country": None,
+                "country_source": None,
                 "status_group": None,
                 "availability": self.AVAILABILITY_INVALID_CONFIG,
                 "availability_confirmed": False,
@@ -1754,6 +1857,12 @@ class Checker:
             )
             status_code = primary_status_code
             fallback_url = None
+            # Страну сервиса берём только из явного заголовка ответа; если
+            # заголовка нет, main.py честно подставит страну IP-маршрута
+            # с пометкой источника (или оставит пусто).
+            service_country = service_country_from_headers(
+                getattr(response, "headers", None)
+            )
 
             # 403 часто означает антибот-проверку Cloudflare, а не блокировку
             # сети. Резервный URL проверяем только при подтверждённой
@@ -1766,6 +1875,8 @@ class Checker:
                 if fallback is not None:
                     status_code = fallback["status_code"]
                     fallback_url = fallback["url"]
+                    if service_country is None:
+                        service_country = fallback.get("country")
                     classification = dict(fallback["classification"])
                     classification["explanation"] = (
                         f"Доступен (HTTP {status_code} через резервный URL); "
@@ -1796,6 +1907,8 @@ class Checker:
                 "status_code": status_code,
                 "primary_status_code": primary_status_code,
                 "fallback_url": fallback_url,
+                "country": service_country,
+                "country_source": "service" if service_country else None,
                 "bot_challenge": bool(
                     primary_challenge
                     and (
@@ -1831,6 +1944,8 @@ class Checker:
                 "connection": connection,
                 "connection_ok": False,
                 "http_response_received": False,
+                "country": None,
+                "country_source": None,
                 "status_group": None,
                 "availability": self._availability_for_connection(connection),
                 "availability_confirmed": False,
@@ -1854,6 +1969,8 @@ class Checker:
                 "connection": self.CONNECTION_NOT_CHECKED,
                 "connection_ok": False,
                 "http_response_received": False,
+                "country": None,
+                "country_source": None,
                 "status_group": None,
                 "availability": self.AVAILABILITY_INTERNAL_ERROR,
                 "availability_confirmed": False,

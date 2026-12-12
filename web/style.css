@@ -1343,6 +1343,64 @@ input[type="number"] {
     color: var(--text-2);
 }
 
+/* ------------------------------------------------------------------ */
+/* Бейдж страны и пиксельный флаг                                      */
+/* ------------------------------------------------------------------ */
+
+.country-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 2px 7px 2px 5px;
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius);
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--text-2);
+    line-height: 1.35;
+    white-space: nowrap;
+}
+
+.country-flag {
+    display: block;
+    flex: 0 0 auto;
+    box-sizing: content-box;
+    width: 15px;
+    height: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+}
+
+.country-badge .country-code {
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    color: var(--text);
+}
+
+/* Фолбэк по IP маршрута: код есть, но сервис страну не сообщал. */
+.country-badge.is-route {
+    border-color: var(--border);
+    background: transparent;
+}
+
+.country-badge.is-route .country-code {
+    color: var(--text-2);
+}
+
+.country-badge.is-empty {
+    border-style: dashed;
+    border-color: var(--border);
+    background: transparent;
+    padding: 2px 7px;
+}
+
+.country-badge.is-empty .country-code {
+    color: var(--text-3);
+    font-weight: 500;
+}
+
 /* Точка внутри бейджа всегда берёт цвет статуса, а не цвет «выполняется» */
 .badge.badge-success .status-indicator {
     background: var(--ok);
@@ -1778,7 +1836,7 @@ input[type="number"] {
     }
 
     .services-table {
-        min-width: 680px;
+        min-width: 760px;
     }
 
     .modal {

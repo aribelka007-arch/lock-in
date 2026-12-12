@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional
 
 import webview
 
-from checker import Checker, normalize_region
+from checker import Checker, normalize_region, resolve_service_country
 from config import APP_VERSION, config, validated_services
 from proxy_port import detect_open_proxy_port, proxy_target, resolve_proxy_port
 
@@ -623,6 +623,15 @@ class Api:
                     raw_error,
                 )
 
+            # Страну сервиса показываем честно: приоритет у заголовка ответа
+            # сервиса, затем — страна IP-маршрута (ipinfo видит тот же
+            # исходящий IP). Если HTTP-ответ не получен, страну не выдумываем.
+            country_info = resolve_service_country(
+                res.get("country"),
+                ip_info.get("country") if ip_info.get("success") else None,
+                response_received=bool(res.get("http_response_received")),
+            )
+
             if res.get("success"):
                 code = res.get("status_code")
                 availability = res.get("availability")
@@ -683,6 +692,8 @@ class Api:
                     "code": code if code is not None else 0,
                     "primary_status_code": res.get("primary_status_code"),
                     "fallback_url": res.get("fallback_url"),
+                    "country": country_info["country"],
+                    "country_source": country_info["country_source"],
                     "bot_challenge": bool(res.get("bot_challenge")),
                     "auth_challenge": bool(res.get("auth_challenge")),
                     "latency": res.get("latency_ms"),
@@ -715,6 +726,8 @@ class Api:
                 "badge": "badge-danger",
                 "code": 0,
                 "latency": res.get("latency_ms"),
+                "country": country_info["country"],
+                "country_source": country_info["country_source"],
                 "error": res.get("error") or res.get("explanation") or "Ошибка соединения",
                 "availability": availability,
                 "connection": res.get("connection") or Checker.CONNECTION_ERROR,

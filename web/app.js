@@ -63,13 +63,63 @@ function formatHttpStatus(service) {
     };
 }
 
+// Страна берётся только из двухбуквенного ISO-кода. Служебные маркеры CDN
+// (XX, T1) и длинные названия не превращаем в бейдж, чтобы не выдумывать
+// страну; для неизвестного кода остаётся прочерк.
+const COUNTRY_UNKNOWN_CODES = new Set(['XX', 'T1', 'ZZ', 'AP', 'A1', 'A2', 'O1', 'EU', 'UN']);
+
+function normalizeCountryCode(value) {
+    if (typeof value !== 'string') return '';
+    // Проверяем исходную строку до upper(): иначе, например, «ß» станет «SS».
+    const raw = value.trim();
+    if (!/^[A-Za-z]{2}$/.test(raw)) return '';
+    const code = raw.toUpperCase();
+    if (COUNTRY_UNKNOWN_CODES.has(code)) return '';
+    return code;
+}
+
+// Модель бейджа страны для таблицы сервисов. Флаг — локальный PNG 15×10 px
+// из пака pixel-flags; если кода нет, флаг не запрашивается вовсе.
+function formatCountryBadge(service) {
+    const data = service || {};
+    const code = normalizeCountryCode(data.country);
+    if (!code) {
+        return {
+            text: '—',
+            code: '',
+            flagSrc: '',
+            hasFlag: false,
+            className: 'country-badge is-empty',
+            title: 'Страна не определена: сервис не сообщил её, и подтверждённых данных о стране нет'
+        };
+    }
+    const source = data.country_source === 'service' || data.country_source === 'route'
+        ? data.country_source
+        : '';
+    const title = source === 'route'
+        ? `Страна egress-IP по данным ipinfo: ${code} (сервис страну не сообщил)`
+        : source === 'service'
+            ? `Страна, которую видит сервис: ${code} (по заголовку ответа сервиса)`
+            : `Страна, которую видит сервис: ${code}`;
+    return {
+        text: code,
+        code,
+        flagSrc: `flags/${code.toLowerCase()}.png`,
+        hasFlag: true,
+        className: source === 'route' ? 'country-badge is-route' : 'country-badge',
+        title
+    };
+}
+
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = {
         PROXY_PORT_MIN,
         PROXY_PORT_MAX,
         validateProxyPort,
         normalizeCheckMode,
-        formatHttpStatus
+        formatHttpStatus,
+        normalizeCountryCode,
+        formatCountryBadge
     };
 }
 
@@ -166,7 +216,7 @@ onReady(() => {
         return {
             get_app_info: async () => ({
                 app_name: 'LOCK.IN',
-                version: '1.2',
+                version: '1.3',
                 default_port: DEFAULT_PORT,
                 proxy_host: '127.0.0.1',
                 proxy_port: DEFAULT_PORT,
@@ -190,7 +240,7 @@ onReady(() => {
                 probes: []
             }),
             get_diagnostics_report: async () => (
-                'LOCK.IN 1.2 — отчёт диагностики (Browser mode)\n\n' +
+                'LOCK.IN 1.3 — отчёт диагностики (Browser mode)\n\n' +
                 'Отчёт доступен в приложении: там же есть файл лога в LocalAppData.'
             ),
             open_log_folder: async () => false,
@@ -798,7 +848,7 @@ onReady(() => {
         if (filtered.length === 0) {
             elements.servicesTbody.innerHTML = `
                 <tr>
-                    <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 24px;">
+                    <td colspan="6" style="text-align: center; color: var(--text-muted); padding: 24px;">
                         Сервисы не найдены или проверка ещё не запускалась
                     </td>
                 </tr>
@@ -812,6 +862,7 @@ onReady(() => {
             const indicatorClass = resolveIndicator(badgeClass);
             const latencyText = s.latency !== undefined && s.latency !== null ? `${s.latency} ms` : '—';
             const detailText = s.reason || s.error || '';
+            const country = formatCountryBadge(s);
             // 403 → 200: основной адрес ответил отказом/антиботом, а доступность
             // подтвердил резервный URL. Показываем оба кода, чтобы не скрывать
             // фактический ответ основного адреса.
@@ -820,6 +871,12 @@ onReady(() => {
             return `
                 <tr>
                     <td style="font-weight: 500;">${escapeHtml(s.name)}</td>
+                    <td>
+                        <span class="${country.className}" title="${escapeHtml(country.title)}" aria-label="${escapeHtml(country.title)}">
+                            ${country.hasFlag ? `<img class="country-flag" src="${country.flagSrc}" alt="" width="15" height="10" loading="lazy" onerror="this.remove()">` : ''}
+                            <span class="country-code mono">${escapeHtml(country.text)}</span>
+                        </span>
+                    </td>
                     <td>
                         <span class="badge ${badgeClass}">
                             <span class="status-indicator ${indicatorClass}"></span>
@@ -843,9 +900,9 @@ onReady(() => {
     function showSkeleton() {
         if (!elements.servicesTbody) return;
         elements.servicesTbody.innerHTML = `
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-90"></div></td></tr>
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-70"></div></td></tr>
-            <tr class="skeleton-row"><td><div class="skeleton-bar w-60"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-80"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-70"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-90"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-80"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-70"></div></td></tr>
+            <tr class="skeleton-row"><td><div class="skeleton-bar w-60"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-50"></div></td><td><div class="skeleton-bar w-30"></div></td><td><div class="skeleton-bar w-40"></div></td><td><div class="skeleton-bar w-80"></div></td></tr>
         `;
     }
 
