@@ -121,7 +121,18 @@ class Api:
                 {
                     "kind": "dns",
                     "text": "DNS: "
-                    + (dns_info.get("detail") or "возможна утечка DNS"),
+                    + (dns_info.get("detail") or "утечка DNS обнаружена"),
+                }
+            )
+        elif dns_status == Checker.DNS_STATUS_SUSPECT:
+            warnings.append(
+                {
+                    "kind": "dns",
+                    "text": "DNS: "
+                    + (
+                        dns_info.get("detail")
+                        or "есть признаки возможной утечки DNS"
+                    ),
                 }
             )
 
@@ -281,6 +292,7 @@ class Api:
                     "latency": None,
                     "detail": message,
                     "error": message,
+                    "evidence": {},
                 },
                 "results": [],
                 "summary": summary,
@@ -496,7 +508,11 @@ class Api:
         dns_info = {
             "success": bool(dns_raw.get("success")),
             "status": dns_raw.get("status")
-            or ("OK" if dns_raw.get("success") else "Ошибка"),
+            or (
+                Checker.DNS_STATUS_OK
+                if dns_raw.get("success")
+                else Checker.DNS_STATUS_ERROR
+            ),
             "mode": dns_raw.get("mode"),
             "mode_label": dns_raw.get("mode_label") or "—",
             "resolver": dns_raw.get("resolver") or "—",
@@ -506,6 +522,7 @@ class Api:
             or dns_raw.get("error")
             or "Нет данных",
             "error": dns_raw.get("error"),
+            "evidence": dns_raw.get("evidence") or {},
         }
 
         if dns_info["success"] is False:

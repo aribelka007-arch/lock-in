@@ -175,12 +175,12 @@ onReady(() => {
                     },
                     dns_info: {
                         success: true,
-                        status: 'OK',
+                        status: 'Признаков утечки не обнаружено',
                         mode: 'proxy',
                         mode_label: `через прокси 127.0.0.1:${DEFAULT_PORT}`,
-                        resolver: '1.1.1.1',
+                        resolver: '192.0.2.53',
                         latency: 38,
-                        detail: 'DNS резолвится на стороне прокси — утечки не обнаружено'
+                        detail: 'Резолверы различаются: 192.0.2.53 через прокси и 198.51.100.53 напрямую; разные подсети и DNS-провайдеры. Признаков утечки не обнаружено'
                     },
                     results: [
                         { id: 'google', name: 'Google', status: 'Доступен', code: 200, latency: 45, reason: 'OK' },
@@ -655,8 +655,9 @@ onReady(() => {
     }
 
     const DNS_BADGES = {
-        'OK': 'badge-success',
-        'Утечка / Direct': 'badge-warning',
+        'Признаков утечки не обнаружено': 'badge-success',
+        'Есть признаки возможной утечки': 'badge-warning',
+        'Утечка обнаружена': 'badge-danger',
         'Ошибка': 'badge-danger',
         'Проверка...': 'badge-neutral'
     };
@@ -664,7 +665,8 @@ onReady(() => {
     function renderDnsInfo(info) {
         if (!elements.dnsCard) return;
 
-        const status = info?.status || (info?.success ? 'OK' : 'Ошибка');
+        const status = info?.status
+            || (info?.success ? 'Признаков утечки не обнаружено' : 'Ошибка');
         const badgeClass = DNS_BADGES[status] || 'badge-danger';
 
         if (elements.dnsBadge) {

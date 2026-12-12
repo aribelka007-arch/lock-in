@@ -25,9 +25,18 @@ class Checker:
 
     # Эхо-сервис, который сообщает, каким резолвером его DNS-запрос был виден.
     DNS_ECHO_URL = "https://edns.ip-api.com/json"
-    DNS_STATUS_OK = "OK"
-    DNS_STATUS_LEAK = "Утечка / Direct"
+    # Формулировки статусов намеренно разделяют подтверждённую утечку,
+    # косвенные признаки и отсутствие признаков. Совпадение резолверов,
+    # одна подсеть или общий DNS-провайдер сами по себе не доказывают утечку.
+    DNS_STATUS_OK = "Признаков утечки не обнаружено"
+    DNS_STATUS_SUSPECT = "Есть признаки возможной утечки"
+    DNS_STATUS_LEAK = "Утечка обнаружена"
     DNS_STATUS_ERROR = "Ошибка"
+
+    # Сравнение разных резолверов по подсети: IPv4 /24, IPv6 /64. Для IPv6
+    # префикс /24 был бы слишком широким и давал ложные совпадения.
+    DNS_IPV4_COMPARE_PREFIX = 24
+    DNS_IPV6_COMPARE_PREFIX = 64
 
     # Ответы, которые при смене ноды в TUN бывают кратковременными:
     # шлюз ещё не переключил маршрут и отвечает 502/503/504.
@@ -656,56 +665,193 @@ class Checker:
         }
 
     @staticmethod
-    def _is_local_resolver(value: str) -> bool:
+    def _normalize_resolver(value: Optional[str]):
+        """Разбирает резолвер как IP, сохраняя IPv4-адрес из IPv4-mapped IPv6."""
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        if not text:
+            return None
         try:
-            return not ipaddress.ip_address(value).is_global
+            address = ipaddress.ip_address(text)
         except ValueError:
-            return False
+            return None
+        mapped = getattr(address, "ipv4_mapped", None)
+        return mapped or address
 
     @classmethod
-    def _dns_leak_reason(
+    def _resolver_network(cls, address):
+        prefix = (
+            cls.DNS_IPV4_COMPARE_PREFIX
+            if address.version == 4
+            else cls.DNS_IPV6_COMPARE_PREFIX
+        )
+        return ipaddress.ip_network(f"{address}/{prefix}", strict=False), prefix
+
+    @staticmethod
+    def _provider_key(value: Optional[str]) -> Optional[str]:
+        """Нормализует гео-метку/провайдера; служебные значения не сравниваем."""
+        if not isinstance(value, str):
+            return None
+        text = value.strip().lower()
+        if not text or text in {"—", "-", "unknown", "n/a", "none"}:
+            return None
+        return text
+
+    @classmethod
+    def _classify_dns_leak(
         cls,
         resolver: str,
         resolver_geo: Optional[str],
         system_resolver: Optional[str],
         system_geo: Optional[str],
-    ) -> Optional[str]:
-        """Короткая причина «DNS идёт напрямую» или None, если утечки не видно."""
-        if cls._is_local_resolver(resolver):
-            return f"Резолвер {resolver} локальный — DNS, похоже, резолвится системой"
+        system_available: bool,
+    ) -> Dict[str, Any]:
+        """Классифицирует DNS-маршрут по трём уровням достоверности.
 
-        if not system_resolver:
-            return None
-
-        if resolver == system_resolver:
-            return (
-                f"Резолвер через прокси совпадает с системным ({resolver}) — "
-                "DNS не уходит в туннель"
-            )
-
-        try:
-            same_network = ipaddress.ip_network(
-                f"{resolver}/24", strict=False
-            ) == ipaddress.ip_network(f"{system_resolver}/24", strict=False)
-        except ValueError:
-            same_network = False
-        if same_network:
-            return (
-                f"Резолвер через прокси из той же сети, что и системный "
-                f"({system_resolver}) — DNS, похоже, резолвится локально"
-            )
-
+        Возвращает статус, понятное объяснение и структурированные данные,
+        на которых основан вывод. Подтверждённая утечка требует прямого
+        совпадения IP-адресов резолверов. Одна подсеть, общий провайдер,
+        локальный резолвер или недоступный системный DNS-сервис дают только
+        косвенные признаки либо неполную проверку.
+        """
+        proxy_address = cls._normalize_resolver(resolver)
+        system_address = cls._normalize_resolver(system_resolver)
+        same_resolver = bool(
+            proxy_address and system_address and proxy_address == system_address
+        )
+        same_subnet = False
+        prefix = None
         if (
-            resolver_geo
-            and system_geo
-            and resolver_geo.strip().lower() == system_geo.strip().lower()
+            proxy_address
+            and system_address
+            and proxy_address.version == system_address.version
         ):
-            return (
-                f"Резолвер через прокси — тот же DNS-провайдер, что и у системы "
-                f"({resolver_geo}) — возможна утечка"
-            )
+            proxy_network, prefix = cls._resolver_network(proxy_address)
+            system_network, _ = cls._resolver_network(system_address)
+            same_subnet = proxy_network == system_network
 
-        return None
+        proxy_provider = cls._provider_key(resolver_geo)
+        system_provider = cls._provider_key(system_geo)
+        same_provider = bool(
+            proxy_provider
+            and system_provider
+            and proxy_provider == system_provider
+        )
+
+        evidence = {
+            "proxy_resolver": resolver or None,
+            "proxy_resolver_geo": resolver_geo or None,
+            "system_resolver": system_resolver or None,
+            "system_resolver_geo": system_geo or None,
+            "system_probe_available": bool(system_available),
+            "comparison_performed": bool(
+                proxy_address and system_available and system_address
+            ),
+            "same_resolver": same_resolver,
+            "same_subnet": same_subnet,
+            "same_provider": same_provider,
+        }
+
+        if not proxy_address:
+            system_note = (
+                f"системный резолвер: {system_resolver}"
+                if system_available and system_address
+                else "системный DNS недоступен или не распознан"
+            )
+            return {
+                "status": cls.DNS_STATUS_OK,
+                "detail": (
+                    f"Резолвер через прокси ({resolver}) не распознан как "
+                    f"IP-адрес; {system_note}. Сравнение неполное — "
+                    "признаков утечки не обнаружено"
+                ),
+                "evidence": evidence,
+            }
+
+        if not proxy_address.is_global:
+            system_note = (
+                f"системный резолвер: {system_resolver}"
+                if system_available and system_address
+                else "системный DNS недоступен или не распознан"
+            )
+            return {
+                "status": cls.DNS_STATUS_SUSPECT,
+                "detail": (
+                    f"Резолвер через прокси локальный или приватный "
+                    f"({resolver}); {system_note}. Это косвенный признак, "
+                    "а не подтверждённая утечка"
+                ),
+                "evidence": evidence,
+            }
+
+        if not system_available:
+            return {
+                "status": cls.DNS_STATUS_OK,
+                "detail": (
+                    f"Резолвер через прокси: {resolver}. Системный DNS-сервис "
+                    "недоступен, сравнить резолверы не удалось. Признаков "
+                    "утечки не обнаружено, но проверка неполная"
+                ),
+                "evidence": evidence,
+            }
+
+        if not system_address:
+            return {
+                "status": cls.DNS_STATUS_OK,
+                "detail": (
+                    f"Резолвер через прокси: {resolver}. Системный DNS-сервис "
+                    f"ответил, но резолвер ({system_resolver}) не распознан "
+                    "как IP-адрес. Сравнение неполное — признаков утечки "
+                    "не обнаружено"
+                ),
+                "evidence": evidence,
+            }
+
+        if same_resolver:
+            return {
+                "status": cls.DNS_STATUS_LEAK,
+                "detail": (
+                    f"Резолвер через прокси и системный резолвер совпадают "
+                    f"({resolver}). Это прямое совпадение IP-адресов: "
+                    "DNS-запросы идут через системный резолвер"
+                ),
+                "evidence": evidence,
+            }
+
+        if same_subnet:
+            return {
+                "status": cls.DNS_STATUS_SUSPECT,
+                "detail": (
+                    f"Резолверы различаются ({resolver} через прокси и "
+                    f"{system_resolver} напрямую), но находятся в одной "
+                    f"подсети /{prefix}. Это косвенный признак возможной "
+                    "утечки, а не доказательство"
+                ),
+                "evidence": evidence,
+            }
+
+        if same_provider:
+            return {
+                "status": cls.DNS_STATUS_SUSPECT,
+                "detail": (
+                    f"Резолверы различаются ({resolver} через прокси и "
+                    f"{system_resolver} напрямую), но совпадает "
+                    f"DNS-провайдер/гео-метка ({resolver_geo}). Это косвенный "
+                    "признак возможной утечки, а не доказательство"
+                ),
+                "evidence": evidence,
+            }
+
+        return {
+            "status": cls.DNS_STATUS_OK,
+            "detail": (
+                f"Резолверы различаются: {resolver} через прокси и "
+                f"{system_resolver} напрямую; разные подсети и DNS-провайдеры. "
+                "Признаков утечки не обнаружено"
+            ),
+            "evidence": evidence,
+        }
 
     def _dns_error_result(
         self,
@@ -730,6 +876,17 @@ class Checker:
             "detail": message,
             "error": message,
             "raw_error": raw_error,
+            "evidence": {
+                "proxy_resolver": None,
+                "proxy_resolver_geo": None,
+                "system_resolver": None,
+                "system_resolver_geo": None,
+                "system_probe_available": False,
+                "comparison_performed": False,
+                "same_resolver": False,
+                "same_subnet": False,
+                "same_provider": False,
+            },
         }
 
     def check_dns(self) -> Dict[str, Any]:
@@ -789,9 +946,24 @@ class Checker:
                 "resolver_geo": geo,
                 "system_resolver": resolver,
                 "latency_ms": latency,
-                "detail": "DNS идёт напрямую через системный резолвер — для режима Direct это нормально",
+                "detail": (
+                    f"Режим Direct: DNS идёт через системный резолвер "
+                    f"({resolver}). Это ожидаемое поведение, проверка "
+                    "утечки через прокси не выполнялась"
+                ),
                 "error": None,
                 "raw_error": None,
+                "evidence": {
+                    "proxy_resolver": None,
+                    "proxy_resolver_geo": None,
+                    "system_resolver": resolver,
+                    "system_resolver_geo": geo,
+                    "system_probe_available": True,
+                    "same_resolver": False,
+                    "same_subnet": False,
+                    "same_provider": False,
+                    "comparison_performed": False,
+                },
             }
 
         # Сравнение с системным резолвером — по возможности (прямой запрос может быть закрыт).
@@ -800,38 +972,26 @@ class Checker:
         system_resolver = system_probe.get("resolver") if system_ok else None
         system_geo = system_probe.get("resolver_geo") if system_ok else None
 
-        leak_reason = self._dns_leak_reason(resolver, geo, system_resolver, system_geo)
-        if leak_reason:
-            return {
-                "success": True,
-                "status": self.DNS_STATUS_LEAK,
-                "mode": "proxy",
-                "mode_label": f"через прокси {self._proxy_label()}",
-                "resolver": resolver,
-                "resolver_geo": geo,
-                "system_resolver": system_resolver,
-                "latency_ms": latency,
-                "detail": leak_reason,
-                "error": None,
-                "raw_error": None,
-            }
-
-        detail = "DNS резолвится на стороне прокси — утечки не обнаружено"
-        if not system_resolver:
-            detail += "; сравнить с системным DNS не удалось"
-
+        classification = self._classify_dns_leak(
+            resolver,
+            geo,
+            system_resolver,
+            system_geo,
+            system_ok,
+        )
         return {
             "success": True,
-            "status": self.DNS_STATUS_OK,
+            "status": classification["status"],
             "mode": "proxy",
             "mode_label": f"через прокси {self._proxy_label()}",
             "resolver": resolver,
             "resolver_geo": geo,
             "system_resolver": system_resolver,
             "latency_ms": latency,
-            "detail": detail,
+            "detail": classification["detail"],
             "error": None,
             "raw_error": None,
+            "evidence": classification["evidence"],
         }
 
     def get_ip_info(self) -> Dict[str, Any]:
