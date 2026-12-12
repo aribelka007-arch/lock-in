@@ -217,10 +217,10 @@ dist\LOCK.IN\LOCK.IN.exe
 
 После каждой сборки хэш архива меняется, поэтому его нужно пересчитывать и
 публиковать вместе с релизом. Для локального `dist\LOCK.IN-win64.zip`
-(от 12.12.2026, 212 587 625 байт) SHA-256:
+(от 12.12.2026, 211 331 209 байт) SHA-256:
 
 ```
-3BD753A93A82AE7FEB47C8C04560D52D1CD5E2809C1F41F64A6E1EBE898CAE12  LOCK.IN-win64.zip
+3329A564BBA1DF046F8E61EB9B98F59CA918C9ABBDEFBDCC5FBBC2979317F5  LOCK.IN-win64.zip
 ```
 
 Пересчитать (PowerShell или `cmd`):
