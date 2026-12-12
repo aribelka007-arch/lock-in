@@ -35,6 +35,17 @@ ICON_FILENAME = "app.ico"
 EVENT_MIN_INTERVAL = 0.08
 
 
+def effective_mode(mode: Any) -> str:
+    """Нормализует режим проверки для UI, логов и диагностики.
+
+    «All Nodes» не реализован и отключён в интерфейсе, поэтому историческое
+    значение "all" трактуется как обычный Proxy, а неизвестное — как Direct.
+    """
+    if mode == "all":
+        return "proxy"
+    return mode if mode in ("direct", "proxy") else "direct"
+
+
 class Api:
     def __init__(self, window_ref=None):
         self._window_ref = window_ref
@@ -244,7 +255,7 @@ class Api:
     def run_check(
         self,
         port: Optional[int] = None,
-        group: str = "PROXY",
+        group: str = "",
         mode: str = "direct",
         run_token: str = "",
     ):
@@ -266,12 +277,12 @@ class Api:
             self._last_summary = None
             self._last_error = None
 
-            using_proxy = mode in ("proxy", "all")
+            using_proxy = mode == "proxy"
             logger.info(
                 "Старт проверки: режим=%s, прокси=%s, группа=%s, run=%s",
                 target.get("mode_label"),
                 target.get("proxy_label") if using_proxy else "—",
-                group,
+                group or "не используется",
                 token or "—",
             )
             if using_proxy and target.get("port_open") is False:
@@ -324,8 +335,7 @@ class Api:
     @staticmethod
     def _prepare_target(port, mode):
         """Определяет режим, порт и адрес прокси, не затирая выбор пользователя."""
-        if mode not in ("direct", "proxy", "all"):
-            mode = "direct"
+        mode = effective_mode(mode)
         target = proxy_target(port, host=config.PROXY_HOST, mode=mode)
         return target["port"], target["proxy_url"], mode, target
 
@@ -381,7 +391,7 @@ class Api:
     def get_app_info(self) -> Dict[str, Any]:
         """Настройки по умолчанию для интерфейса."""
         target = proxy_target(None, host=config.PROXY_HOST, mode="direct")
-        default_mode = config.MODE if config.MODE in ("direct", "proxy", "all") else "direct"
+        default_mode = effective_mode(config.MODE)
         return {
             "app_name": APP_NAME,
             "version": APP_VERSION,
@@ -429,14 +439,14 @@ class Api:
     ):
         route_label = (
             target.get("proxy_label")
-            if target and target.get("mode") in ("proxy", "all")
+            if target and target.get("mode") == "proxy"
             else "Direct"
         )
         self._emit(
             "check-progress",
             {
                 "step": "ip",
-                "message": f"Получение IP ({route_label}, {group})...",
+                "message": f"Получение IP ({route_label})...",
                 "progress": 10,
                 "target": target,
             },
@@ -505,7 +515,7 @@ class Api:
             dns_raw = {
                 "success": False,
                 "status": "Ошибка",
-                "mode": "proxy" if mode in ("proxy", "all") else "direct",
+                "mode": "proxy" if mode == "proxy" else "direct",
                 "mode_label": "—",
                 "resolver": "—",
                 "latency_ms": None,
@@ -901,7 +911,7 @@ def build_diagnostics_report(
         f"Файл лога: {log_path}",
         "",
         "--- Настройки прокси ---",
-        f"Режим по умолчанию: {config.MODE}",
+        f"Режим по умолчанию: {effective_mode(config.MODE)}",
         f"Прокси по умолчанию: {config.PROXY_HOST}:{config.PROXY_PORT}",
         f"Порт задан через CLASH_PROXY_PORT: "
         f"{'да' if getattr(config, 'PROXY_PORT_FROM_ENV', False) else 'нет'}",

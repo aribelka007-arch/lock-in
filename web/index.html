@@ -79,13 +79,14 @@
                     </div>
 
                     <div class="control-group">
-                        <label for="group-select" class="field-label">
+                        <span class="field-label" id="group-label">
                             <span class="field-key">GROUP</span>
-                            <span class="field-name">Группа нод</span>
-                        </label>
+                            <span class="field-name">Группа нод &middot; недоступно</span>
+                        </span>
                         <div class="input-wrapper">
-                            <input type="text" id="group-select" value="PROXY" placeholder="PROXY" spellcheck="false" autocomplete="off">
+                            <input type="text" id="group-select" value="не используется" readonly disabled aria-labelledby="group-label" aria-describedby="group-hint" spellcheck="false" autocomplete="off">
                         </div>
+                        <span class="field-hint" id="group-hint">Выбор группы нод не поддерживается: проверяется текущий активный маршрут клиента.</span>
                     </div>
 
                     <div class="control-group control-group--mode">
@@ -96,8 +97,9 @@
                         <div class="mode-switch" role="group" aria-labelledby="mode-label">
                             <button type="button" class="mode-btn active" data-mode="direct" id="btn-direct">Direct</button>
                             <button type="button" class="mode-btn" data-mode="proxy" id="btn-proxy">Proxy</button>
-                            <button type="button" class="mode-btn" data-mode="all" id="btn-all">All Nodes</button>
+                            <button type="button" class="mode-btn" data-mode="all" id="btn-all" disabled aria-disabled="true" aria-describedby="mode-hint" title="Недоступно: автоматический перебор узлов не реализован">All Nodes</button>
                         </div>
+                        <span class="field-hint" id="mode-hint">&laquo;All Nodes&raquo; недоступен: автоматический перебор узлов не реализован. Используйте Proxy.</span>
                     </div>
 
                     <div class="control-action">

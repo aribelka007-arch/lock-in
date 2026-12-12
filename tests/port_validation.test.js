@@ -8,7 +8,8 @@ const assert = require('node:assert/strict');
 const {
     PROXY_PORT_MIN,
     PROXY_PORT_MAX,
-    validateProxyPort
+    validateProxyPort,
+    normalizeCheckMode
 } = require('../web/app.js');
 
 test('пустое значение означает автопоиск', () => {
@@ -52,4 +53,14 @@ test('0, выход за диапазон и нечисловые значени
         assert.equal(result.auto, false, `value=${String(value)}`);
         assert.ok(result.error, `value=${String(value)}`);
     }
+});
+
+test('недоступный All Nodes не попадает в режим проверки', () => {
+    // Кнопка All Nodes отключена: историческое значение «all» ведёт себя как Proxy.
+    assert.equal(normalizeCheckMode('proxy'), 'proxy');
+    assert.equal(normalizeCheckMode('all'), 'proxy');
+    assert.equal(normalizeCheckMode('direct'), 'direct');
+    assert.equal(normalizeCheckMode(''), 'direct');
+    assert.equal(normalizeCheckMode(undefined), 'direct');
+    assert.equal(normalizeCheckMode('unknown'), 'direct');
 });

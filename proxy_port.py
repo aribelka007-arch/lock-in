@@ -552,9 +552,14 @@ def proxy_target(port: Any = None, host: Optional[str] = None, mode: str = "prox
 
     Для Direct сокет не проверяется: пользователь сознательно не использует
     локальный прокси, и предупреждение о закрытом порте было бы шумом.
+
+    Исторический режим "all" (All Nodes) не перебирает узлы и отключён в UI:
+    он трактуется как обычный Proxy, чтобы не показывать несуществующий выбор.
     """
-    safe_mode = mode if mode in ("direct", "proxy", "all") else "direct"
-    using_proxy = safe_mode in ("proxy", "all")
+    if mode == "all":
+        mode = "proxy"
+    safe_mode = mode if mode in ("direct", "proxy") else "direct"
+    using_proxy = safe_mode == "proxy"
     resolution = resolve_proxy_port(
         port,
         host=host,
@@ -563,7 +568,6 @@ def proxy_target(port: Any = None, host: Optional[str] = None, mode: str = "prox
     labels = {
         "direct": "Direct (напрямую)",
         "proxy": "Proxy (через локальный прокси)",
-        "all": "All Nodes (как Proxy)",
     }
     return {
         "mode": safe_mode,

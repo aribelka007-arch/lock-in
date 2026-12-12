@@ -27,8 +27,19 @@ function validateProxyPort(value) {
     return { port, auto: false, error: null };
 }
 
+// Режим «All Nodes» не реализован и отключён в интерфейсе. Историческое
+// значение «all» трактуем как обычный Proxy, чтобы не обещать перебор узлов.
+function normalizeCheckMode(mode) {
+    return mode === 'proxy' || mode === 'all' ? 'proxy' : 'direct';
+}
+
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { PROXY_PORT_MIN, PROXY_PORT_MAX, validateProxyPort };
+    module.exports = {
+        PROXY_PORT_MIN,
+        PROXY_PORT_MAX,
+        validateProxyPort,
+        normalizeCheckMode
+    };
 }
 
 function onReady(fn) {
@@ -71,10 +82,8 @@ onReady(() => {
     const elements = {
         proxyPort: document.getElementById('proxy-port'),
         detectPortBtn: document.getElementById('detect-port-btn'),
-        groupSelect: document.getElementById('group-select'),
         btnDirect: document.getElementById('btn-direct'),
         btnProxy: document.getElementById('btn-proxy'),
-        btnAll: document.getElementById('btn-all'),
         runBtn: document.getElementById('run-btn'),
         refreshIpBtn: document.getElementById('refresh-ip-btn'),
         backendStatus: document.getElementById('backend-status'),
@@ -312,9 +321,7 @@ onReady(() => {
         const label = (info && info.proxy_label) || `${host}:${port}`;
         elements.proxyTarget.textContent = label;
 
-        const modeNote = state.mode === 'all'
-            ? 'All Nodes сейчас работает как Proxy'
-            : 'HTTP-прокси';
+        const modeNote = 'HTTP-прокси';
         if (info && info.port_open === false) {
             setNote('не найден — проверьте порт в клиенте или выберите Direct', true);
         } else if (info && info.port_open === true) {
@@ -870,19 +877,18 @@ onReady(() => {
     });
 
     function setMode(mode) {
-        state.mode = mode;
-        [elements.btnDirect, elements.btnProxy, elements.btnAll].forEach((btn) => {
+        // Кнопка All Nodes отключена: в состояние попадают только Direct/Proxy.
+        state.mode = normalizeCheckMode(mode);
+        [elements.btnDirect, elements.btnProxy].forEach((btn) => {
             if (btn) btn.classList.remove('active');
         });
-        if (mode === 'direct' && elements.btnDirect) elements.btnDirect.classList.add('active');
-        if (mode === 'proxy' && elements.btnProxy) elements.btnProxy.classList.add('active');
-        if (mode === 'all' && elements.btnAll) elements.btnAll.classList.add('active');
+        if (state.mode === 'direct' && elements.btnDirect) elements.btnDirect.classList.add('active');
+        if (state.mode === 'proxy' && elements.btnProxy) elements.btnProxy.classList.add('active');
         updateTargetPreview();
     }
 
     if (elements.btnDirect) elements.btnDirect.addEventListener('click', () => setMode('direct'));
     if (elements.btnProxy) elements.btnProxy.addEventListener('click', () => setMode('proxy'));
-    if (elements.btnAll) elements.btnAll.addEventListener('click', () => setMode('all'));
 
     if (elements.proxyPort) {
         elements.proxyPort.addEventListener('input', () => {
@@ -961,11 +967,11 @@ onReady(() => {
         if (elements.runBtn) elements.runBtn.disabled = true;
 
         const port = portCheck.auto ? null : portCheck.port;
-        const group = elements.groupSelect?.value?.trim() || 'PROXY';
+        // Группа не выбирается в интерфейсе: бэкенд не переключает группы.
+        const group = '';
+        const mode = normalizeCheckMode(state.mode);
         if (state.portExplicit && !state.portFromEnv && port !== null) saveStoredPort(port);
-        const modeLabel = state.mode === 'proxy'
-            ? 'Proxy'
-            : (state.mode === 'all' ? 'All Nodes' : 'Direct');
+        const modeLabel = mode === 'proxy' ? 'Proxy' : 'Direct';
         const portLabel = port > 0 ? `порт ${port}` : 'порт будет определён автоматически';
 
         // Старые значения стираем сразу: иначе до конца проверки в окне
@@ -1001,7 +1007,7 @@ onReady(() => {
         }, CHECK_TIMEOUT_MS);
 
         try {
-            const res = await api.run_check(port, group, state.mode, runToken);
+            const res = await api.run_check(port, group, mode, runToken);
             if (state.runToken !== runToken) return; // запуск уже неактуален
             if (!res) throw new Error('Пустой ответ от бэкенда');
 

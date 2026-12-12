@@ -472,6 +472,38 @@ class ApiProxySettingsTests(unittest.TestCase):
         self.assertFalse(target["auto"])
         self.assertIn(str(closed), target["message"])
 
+    def test_prepare_target_legacy_all_nodes_resolves_to_proxy(self):
+        # «All Nodes» отключён в UI и не перебирает узлы: историческое значение
+        # должно вести себя как обычный Proxy, а не создавать отдельный режим.
+        closed = _closed_local_port()
+        port, url, mode, target = Api._prepare_target(closed, "all")
+        self.assertEqual(port, closed)
+        self.assertEqual(url, f"http://127.0.0.1:{closed}")
+        self.assertEqual(mode, "proxy")
+        self.assertEqual(target["mode"], "proxy")
+        self.assertEqual(target["mode_label"], "Proxy (через локальный прокси)")
+
+    def test_app_info_maps_legacy_all_mode_to_proxy(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(os.environ, {"LOCALAPPDATA": temp_dir}):
+                with patch.object(config, "MODE", "all"):
+                    info = Api().get_app_info()
+        self.assertEqual(info["default_mode"], "proxy")
+
+    def test_proxy_target_legacy_all_mode_reports_proxy(self):
+        closed = _closed_local_port()
+        target = proxy_target(closed, host="127.0.0.1", mode="all")
+        self.assertEqual(target["mode"], "proxy")
+        self.assertEqual(target["mode_label"], "Proxy (через локальный прокси)")
+
+    def test_diagnostics_report_uses_effective_mode(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch.dict(os.environ, {"LOCALAPPDATA": temp_dir}):
+                with patch.object(config, "MODE", "all"):
+                    report = build_diagnostics_report()
+        self.assertIn("Режим по умолчанию: proxy", report)
+        self.assertNotIn("Режим по умолчанию: all", report)
+
     def test_prepare_target_refuses_invalid_port(self):
         for value in (0, "abc", 70000):
             with self.subTest(value=value):
